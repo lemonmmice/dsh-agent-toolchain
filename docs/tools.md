@@ -116,17 +116,21 @@ capture — and therefore carries the gate described in
 
 | Tool | | What it does |
 | --- | --- | --- |
-| `memory_save` | Write | Stores a scoped key → value memory; refuses content that looks like a secret. |
-| `memory_recall` | Read | Reads one key back. |
-| `memory_forget` | Write | Deletes one key. |
-| `memory_index` | Write | Indexes a directory incrementally (by mtime) so it can be searched semantically. |
-| `memory_search` | Read | Semantic search over indexed content, returning the matching fragments and their source files. |
-| `memory_status` | Read | Index size, KV count, **and which embedding backend is in use** — because that decides whether content leaves the machine. |
+| `memory_index` | Write | Indexes a directory into SQLite FTS5 + a Rust vector store with two-level incremental skipping (mtime/config, then content sha256); deleted files are swept in the same batch and sensitive files are skipped fail-closed. |
+| `memory_search` | Read | Hybrid retrieval (dense + BM25 via RRF, cognitive activation, MMR); hits carry `sourceType`, line ranges, symbol/heading metadata and `scoreBreakdown`. `mode` is `hybrid` / `vector` / `bm25`; bigram or an unavailable remote embedder degrades to BM25 with `fallbackReason`. |
+| `memory_save` | Write | Stores a scoped cognitive memory (`fact` / `convention` / `decision` / `debug` / `procedural`); same key + scope forms a supersede chain, and near-duplicate different keys are reported as `potentialConflicts`. Refuses content that looks like a secret. |
+| `memory_recall` | Read | Reads one active memory back, with metadata and an `expired` flag; `includeHistory=true` follows the supersede chain. |
+| `memory_forget` | Write | Soft-archives the active row by default (history and audit retained); `hard=true` physically deletes every version of the key. |
+| `memory_status` | Read | File/chunk/memory counts, kind/status distributions, vector store sizes, **and which embedding backend is in use** — because that decides whether content leaves the machine. |
+| `memory_list` | Read | Lists memories by scope / kind / tag / status without knowing the key, with expiry metadata. |
+| `memory_context` | Read | Assembles pinned/convention/procedural, query-relevant and activation-ranked memories under a strict token budget; over-budget items are omitted, never truncated. |
+| `memory_consolidate` | Write | Previews (default) or applies expiry archival, near-duplicate supersede and stale-debug pruning, recording every applied change in the audit trail. |
 
-Memory saves accept optional `kind`, `reason` and `ttlDays`; debug memories default to 14 days,
-and zero disables expiry. Recall preserves expired rows and returns `expired`, provenance and
-expiry metadata. Status reports per-kind and expired counts; search hits include index time
-and embedding identity for newly indexed chunks.
+Saves accept optional `kind`, `reason`, `ttlDays`, `importance`, `confidence`, `tags`, `pinned` and
+`supersedes`; debug memories default to 14 days of expiry, other kinds never expire. Status reports
+per-kind/per-status and expired counts. Search hits include index time, line ranges and embedding
+identity for newly indexed chunks. Indexing is `all-or-nothing` per file; the returned
+`indexed`/`skipped`/`sensitiveSkipped`/`deleted` counts distinguish what actually happened.
 
 ## Optional layers
 

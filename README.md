@@ -189,7 +189,7 @@ npm run build:terminal-inspector   # dsh-win-terminal-inspector
 | [dsh-postman](./plugins/dsh-postman/README.md) | 宿主里的 Postman 式 HTTP 客户端：从宿主侧发请求（没有浏览器 CORS 限制）、历史记录、带文件夹的集合、环境、断言和变量提取、集合运行器、WebSocket 客户端，以及 `http_request` / `http_collection` 两个 Agent 工具。 |
 | [dsh-perf](./plugins/dsh-perf/README.md) | UI 卡顿测量（窗口消息往返延迟、P50/P95/P99、卡顿事件）、完整 dump 采集 + ClrMD 分析、托管堆统计、GC 根引用链、ETW 采样 / 热点调用栈 / 火焰图和分配折叠、UI 冻结（墙钟时间）分析、按线程/时间窗口/方法分组的离线 CPU 采样拆解。 |
 | [dsh-hang-inspector](./plugins/dsh-hang-inspector/README.md) | 卡死诊断：监测主窗口响应、自动收集证据包（冻结截图、时间线、进程信息、网络 trace 尾部、dump），分析托管线程栈并把卡死位置映射到项目源码。 |
-| [dsh-memory](./plugins/dsh-memory/README.md) | 宿主的长期记忆：对已索引的工作区文档做语义搜索、跨会话的键值约定、按修改时间增量索引、淘汰过期分块、保存时过滤 token 和密钥。 |
+| [dsh-memory](./plugins/dsh-memory/README.md) | 宿主的长期记忆：SQLite FTS5 + Rust 向量库对工作区做混合检索（向量 + BM25）、五类认知记忆的取代链与审计、按 Token 预算装配工作记忆、两级增量索引与批内清理、保存/索引时 fail-closed 过滤 token 和密钥。 |
 | [dsh-win-terminal-inspector](./plugins/dsh-win-terminal-inspector/README.md) | 检查常驻 shell 的 Windows 终端（ConPTY）。 |
 | [dsh-jev](./docs/jev-integration.md) | 可选的 TypeSafe Jev 决策层：批量的类型化路由/证据判断，需要显式同意才发送远程数据；只给建议，从不执行它选中的动作。 |
 

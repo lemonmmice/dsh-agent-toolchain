@@ -1,16 +1,31 @@
-// embedding provider：MiniMax embo-01 优先；无 key 时降级为字符 bigram 稀疏向量（零成本开箱可用）
+// Embedding provider：OpenAI 兼容 / MiniMax embo-01 / 本地 bigram 三级选择。
+//
+// 这里的两个关键点：
+// 1. 非对称检索：MiniMax 的 `type` 与磁盘缓存都必须区分 `db`（索引入库）和
+//    `query`（查询），两组向量绝不能串用。
+// 2. 批量与去重：索引时按 batchSize 合批；`embed()` 用 single-flight 合并
+//    同文本并发请求，避免重复打远端 API。所有远程请求都有超时上界。
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
+const DEFAULT_MINIMAX_BASE = "https://api.minimax.chat/v1";
+const DEFAULT_OPENAI_BASE = "https://api.openai.com/v1";
+const DEFAULT_OPENAI_MODEL = "text-embedding-3-small";
+const MAX_BATCH_SIZE = 32;
+const DEFAULT_TIMEOUT_MS = 20_000;
+
+/** 读取 ~/.dsh/.credentials.yaml 中的大写键值；文件不存在或格式异常时返回空对象。 */
 function readCreds() {
   try {
-    const f = path.join(process.env.DSH_HOME || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, ".dsh") : path.join(require("node:os").homedir(), ".dsh")), ".credentials.yaml");
-    if (!fs.existsSync(f)) return {};
+    const home = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
+    const file = path.join(home, ".credentials.yaml");
+    if (!fs.existsSync(file)) return {};
     const out = {};
-    for (const line of fs.readFileSync(f, "utf-8").split(/\r?\n/)) {
-      const m = line.match(/^\s*([A-Z_]+):\s*(.+?)\s*$/);
-      if (m) out[m[1]] = m[2].trim();
+    for (const line of fs.readFileSync(file, "utf-8").split(/\r?\n/)) {
+      const match = line.match(/^\s*([A-Z_]+):\s*(.+?)\s*$/);
+      if (match) out[match[1]] = match[2].trim().replace(/^["']|["']$/g, "");
     }
     return out;
   } catch {
@@ -18,109 +33,297 @@ function readCreds() {
   }
 }
 
-// 字符 bigram 稀疏向量：中文友好、零依赖、可比较相似度
+function isVector(value) {
+  return Array.isArray(value) && value.length > 0 && value.every((number) => Number.isFinite(number));
+}
+
+/** 字符 bigram 稀疏向量：中文友好、零依赖、可比较相似度。 */
 function bigramVector(text) {
-  const s = String(text ?? "").toLowerCase();
+  const source = String(text ?? "").toLowerCase();
   const map = new Map();
-  for (let i = 0; i < s.length - 1; i++) {
-    const g = s.slice(i, i + 2);
-    map.set(g, (map.get(g) || 0) + 1);
+  for (let i = 0; i < source.length - 1; i++) {
+    const gram = source.slice(i, i + 2);
+    map.set(gram, (map.get(gram) || 0) + 1);
   }
   let norm = 0;
-  for (const v of map.values()) norm += v * v;
+  for (const value of map.values()) norm += value * value;
   norm = Math.sqrt(norm) || 1;
-  return { map, norm };
+  return { sparse: map, norm, dim: 0, kind: "bigram" };
+}
+
+function timeoutLimit() {
+  const configured = Number(process.env.DSH_MEMORY_EMBED_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS;
+  return Math.max(100, configured);
+}
+
+function clampBatchSize(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 16;
+  return Math.max(1, Math.min(MAX_BATCH_SIZE, Math.trunc(number)));
 }
 
 export class EmbedProvider {
-  constructor({ cacheDir = null, apiKey = undefined } = {}) {
-    this.mode = "minimax";
-    this.apiKey = apiKey !== undefined ? apiKey : (process.env.MINIMAX_CN_API_KEY || readCreds().MINIMAX_CN_API_KEY || null);
-    this.baseURL = "https://api.minimax.chat/v1";
-    this.model = "embo-01";
-    if (!this.apiKey) this.mode = "bigram";
+  constructor({ cacheDir = null, apiKey = undefined, provider = undefined, baseURL = undefined, model = undefined, dimensions = undefined } = {}) {
     this.cacheDir = cacheDir;
+    this.dimensions = dimensions ?? undefined;
+    this._inflight = new Map();
+
+    const requested = String(provider || process.env.DSH_MEMORY_EMBED_PROVIDER || "").trim().toLowerCase();
+    const wantsOpenAI = requested === "openai" || requested === "openai-compatible";
+    const explicitKey = apiKey !== undefined;
+    const creds = explicitKey ? {} : readCreds();
+    const openaiKey = wantsOpenAI
+      ? (explicitKey
+          ? (apiKey || null)
+          : (process.env.DSH_MEMORY_EMBED_API_KEY || process.env.OPENAI_API_KEY || creds.DSH_MEMORY_EMBED_API_KEY || creds.OPENAI_API_KEY || null))
+      : null;
+    const minimaxKey = !wantsOpenAI
+      ? (explicitKey
+          ? (apiKey || null)
+          : (process.env.MINIMAX_CN_API_KEY || creds.MINIMAX_CN_API_KEY || null))
+      : null;
+
+    if (wantsOpenAI && openaiKey) {
+      this.mode = "openai";
+      this.apiKey = openaiKey;
+      this.baseURL = String(baseURL || process.env.DSH_MEMORY_EMBED_BASE_URL || DEFAULT_OPENAI_BASE).replace(/\/+$/, "");
+      this.model = String(model || process.env.DSH_MEMORY_EMBED_MODEL || DEFAULT_OPENAI_MODEL);
+    } else if (minimaxKey) {
+      this.mode = "minimax";
+      this.apiKey = minimaxKey;
+      this.baseURL = String(baseURL || process.env.DSH_MEMORY_EMBED_BASE_URL || DEFAULT_MINIMAX_BASE).replace(/\/+$/, "");
+      this.model = String(model || process.env.DSH_MEMORY_EMBED_MODEL || "embo-01");
+    } else {
+      this.mode = "bigram";
+      this.apiKey = null;
+      this.baseURL = baseURL ? String(baseURL).replace(/\/+$/, "") : null;
+      this.model = model ? String(model) : null;
+    }
   }
 
-  get label() { return this.mode === "minimax" ? "MiniMax embo-01" : "bigram（本地降级）"; }
+  get label() {
+    if (this.mode === "openai") return `OpenAI (${this.model})`;
+    if (this.mode === "minimax") return "MiniMax embo-01";
+    return "bigram（本地降级）";
+  }
 
-  async embed(text, { deadline = Infinity } = {}) {
-    if (Date.now() >= deadline) throw new Error('embedding deadline exceeded');
-    if (this.mode === "bigram") {
-      const { map, norm } = bigramVector(text);
-      return { sparse: map, norm, dim: 0, kind: "bigram" };
-    }
-    const cacheKey = createHash("sha256").update(JSON.stringify([this.baseURL, this.model, String(text)])).digest("hex");
-    const cachePath = this.cacheDir ? path.join(this.cacheDir, "emb-" + cacheKey + ".json") : null;
-    if (cachePath && fs.existsSync(cachePath)) return JSON.parse(fs.readFileSync(cachePath, "utf-8")).vector;
-    // ⚠ F-053：这个 fetch 原来**没有超时**。embedding 走的是**远程** api.minimax.chat，
-    //   网络一慢/不通，`memory_index` 就**永远挂着**（2026-09-14 真事故：我的调用因此挂死、
-    //   最后被打断，而被打断又撞上"非原子的原地写"，把 43.9MB 的向量索引清成 0 字节）。
-    //   ⇒ 远程调用必须有**上界**；超时要给**可执行的下一步**，而不是让调用方干等。
-    //   ⚠ 用 `AbortController` + **ref 的 `setTimeout`**，而不是 `AbortSignal.timeout()`：
-    //     后者内部的定时器是 **unref** 的，在"没有别的活动"的进程里**可能根本不触发**
-    //     （本仓实测：离线验证里它就没触发，进程带着未 settle 的 await 退出）。
-    //     保活与否不该决定"超时生不生效"。
-    const timeoutMs = Math.min(Math.max(1000, Number(process.env.DSH_MEMORY_EMBED_TIMEOUT_MS) || 20000), Math.max(1, deadline - Date.now()));
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(new Error('embedding timeout')), timeoutMs);
-    const aborted = new Promise((resolve, reject) => {
-      ctrl.signal.addEventListener('abort', () => reject(ctrl.signal.reason), { once: true });
-    });
-    let vector;
+  _endpoint() {
+    if (!this.baseURL) throw new Error("embedding baseURL is not configured");
+    return /\/embeddings$/.test(this.baseURL) ? this.baseURL : this.baseURL + "/embeddings";
+  }
+
+  _assertDeadline(deadline) {
+    if (Number.isFinite(deadline) && Date.now() >= deadline) throw new Error("embedding deadline exceeded");
+  }
+
+  /** 缓存键必须同时包含 inputType：db/query 向量语义不同，绝不能串用。 */
+  _cachePath(text, inputType) {
+    if (!this.cacheDir) return null;
+    const key = createHash("sha256")
+      .update(JSON.stringify([this.baseURL, this.model, inputType, String(text)]))
+      .digest("hex");
+    return path.join(this.cacheDir, "emb-" + key + ".json");
+  }
+
+  _readCache(text, inputType) {
+    const file = this._cachePath(text, inputType);
+    if (!file || !fs.existsSync(file)) return null;
     try {
-      const request = async () => {
-        const res = await fetch(this.baseURL + "/embeddings", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: "Bearer " + this.apiKey },
-          body: JSON.stringify({ model: this.model, texts: [String(text).slice(0, 8000)], type: "query" }),
-          signal: ctrl.signal
-        });
-        if (!res.ok) {
-          if (res.body) await res.body.cancel();
-          throw Object.assign(new Error('embedding HTTP error'), { httpStatus: res.status });
-        }
-        const data = await res.json();
-        if (!Array.isArray(data.vectors?.[0]) || data.vectors[0].length === 0 || data.vectors[0].some(value => !Number.isFinite(value))) throw new Error('invalid embedding vector');
-        return data.vectors[0];
-      };
-      vector = await Promise.race([request(), aborted]);
-    } catch (e) {
-      const timedOut = ctrl.signal.aborted;
-      const why = timedOut ? ('远程 embedding **超时 ' + timeoutMs + 'ms**') : ('远程 embedding 失败：' + (Number.isInteger(e?.httpStatus) ? 'HTTP ' + e.httpStatus : '网络或响应格式错误'));
-      throw new Error(why + '（' + this.baseURL + '）。' +
-        '下一步：① 换更长的超时 DSH_MEMORY_EMBED_TIMEOUT_MS=60000 再试；' +
-        '② 或者清掉 MINIMAX_CN_API_KEY 走**本地 bigram** 降级（不外传、不需网络）；' +
-        '③ 已写入的分块是完整的（原子写），不会因为这次失败丢历史。');
+      const parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
+      return isVector(parsed?.vector) ? parsed.vector : null;
+    } catch {
+      return null; // 损坏缓存按 miss 处理，下次写入会用原子 rename 覆盖。
+    }
+  }
+
+  /** 临时文件 + rename，避免进程被杀时留下半截 JSON 缓存。 */
+  _writeCache(text, inputType, vector) {
+    const file = this._cachePath(text, inputType);
+    if (!file) return;
+    const temp = file + "." + process.pid + "." + randomUUID() + ".tmp";
+    try {
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+      fs.writeFileSync(temp, JSON.stringify({ vector }));
+      fs.renameSync(temp, file);
+    } catch {
+      try { fs.unlinkSync(temp); } catch { /* best effort */ }
+    }
+  }
+
+  /**
+   * 远端批量请求（不查缓存、不做 single-flight）。
+   * 超时定时器必须是 ref 的 setTimeout：否则进程空闲时 unref 定时器可能不触发，
+   * 调用方会带着一个永远不会 settle 的 await 退出。错误响应体一律 cancel。
+   */
+  async _requestRemote(texts, { inputType, deadline }) {
+    this._assertDeadline(deadline);
+    const remaining = Number.isFinite(deadline) ? Math.max(1, deadline - Date.now()) : Infinity;
+    const timeoutMs = Math.max(1, Math.min(timeoutLimit(), remaining));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("embedding timeout")), timeoutMs);
+    const aborted = new Promise((_, reject) => {
+      controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+    });
+
+    const request = async () => {
+      const isOpenAI = this.mode === "openai";
+      const clipped = texts.map((text) => String(text ?? "").slice(0, 8000));
+      const body = isOpenAI
+        ? {
+            model: this.model,
+            input: clipped,
+            ...(Number.isFinite(this.dimensions) && this.dimensions > 0 ? { dimensions: this.dimensions } : {}),
+          }
+        : {
+            model: this.model,
+            texts: clipped,
+            type: inputType === "db" ? "db" : "query",
+          };
+      const res = await fetch(this._endpoint(), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + this.apiKey },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        if (res.body) await res.body.cancel();
+        throw Object.assign(new Error("embedding HTTP error"), { httpStatus: res.status });
+      }
+      const data = await res.json();
+      let vectors;
+      if (isOpenAI) {
+        if (!Array.isArray(data?.data)) throw new Error("invalid OpenAI embedding response");
+        vectors = [...data.data]
+          .sort((a, b) => Number(a?.index) - Number(b?.index))
+          .map((row) => row?.embedding);
+      } else {
+        if (!Array.isArray(data?.vectors)) throw new Error("invalid MiniMax embedding response");
+        vectors = data.vectors;
+      }
+      if (vectors.length !== texts.length) throw new Error("embedding response length mismatch");
+      for (const vector of vectors) {
+        if (!isVector(vector)) throw new Error("invalid embedding vector");
+      }
+      return vectors;
+    };
+
+    try {
+      return await Promise.race([request(), aborted]);
+    } catch (error) {
+      const timedOut = controller.signal.aborted;
+      const status = Number.isInteger(error?.httpStatus) ? "HTTP " + error.httpStatus : null;
+      const why = timedOut
+        ? "远程 embedding 超时 " + timeoutMs + "ms"
+        : "远程 embedding 失败：" + (status || "网络或响应格式错误");
+      throw new Error(why + "（" + this.baseURL + "）。" +
+        "下一步：① 调大 DSH_MEMORY_EMBED_TIMEOUT_MS 后重试；" +
+        "② 或移除 API key 走本地 bigram 降级（不外传、不需网络）。");
     } finally {
       clearTimeout(timer);
     }
-    if (this.cacheDir) {
-      fs.mkdirSync(this.cacheDir, { recursive: true });
-      fs.writeFileSync(cachePath, JSON.stringify({ vector }));
+  }
+
+  /** 带磁盘缓存的远端单/多文本解析；embedBatch 与 embed 共用。 */
+  async _embedRemote(texts, { inputType, deadline }) {
+    const unique = [...new Set(texts.map((text) => String(text ?? "")))];
+    const found = new Map();
+    const missing = [];
+    for (const text of unique) {
+      const cached = this._readCache(text, inputType);
+      if (cached) found.set(text, cached);
+      else missing.push(text);
     }
-    return vector;
+    for (let at = 0; at < missing.length; at += MAX_BATCH_SIZE) {
+      this._assertDeadline(deadline);
+      const batch = missing.slice(at, at + MAX_BATCH_SIZE);
+      const vectors = await this._requestRemote(batch, { inputType, deadline });
+      for (let i = 0; i < batch.length; i++) {
+        found.set(batch[i], vectors[i]);
+        this._writeCache(batch[i], inputType, vectors[i]);
+      }
+    }
+    return texts.map((text) => found.get(String(text ?? "")));
+  }
+
+  /**
+   * 单条 embedding（旧签名完全兼容）。
+   * 默认 `inputType = 'query'`；相同 [mode, baseURL, model, inputType, text]
+   * 的并发调用复用同一个 Promise。若新调用的 deadline 更紧，则宁可另发一次，
+   * 也不把一个可能超期的 Promise 强绑给调用方。
+   */
+  async embed(text, { inputType = "query", deadline = Infinity } = {}) {
+    this._assertDeadline(deadline);
+    const source = String(text ?? "");
+    const key = JSON.stringify([this.mode, this.baseURL, this.model, inputType, source]);
+    const existing = this._inflight.get(key);
+    if (existing && existing.deadline <= deadline) return existing.promise;
+
+    const entry = { deadline, promise: null };
+    entry.promise = (async () => {
+      if (this.mode === "bigram") return bigramVector(source);
+      return (await this._embedRemote([source], { inputType, deadline }))[0];
+    })();
+    this._inflight.set(key, entry);
+    entry.promise.finally(() => {
+      if (this._inflight.get(key) === entry) this._inflight.delete(key);
+    }).catch(() => { /* 由调用方的 await 处理，避免 finally 链产生未处理拒绝 */ });
+    return entry.promise;
+  }
+
+  /**
+   * 批量 embedding。远端模式先去重并查缓存，只对 miss 的文本按 batchSize 合批。
+   * 返回数组与输入顺序、长度一一对应。
+   */
+  async embedBatch(texts, { inputType = "db", deadline = Infinity, batchSize = 16 } = {}) {
+    const list = Array.isArray(texts) ? texts.map((text) => String(text ?? "")) : [];
+    if (list.length === 0) return [];
+    this._assertDeadline(deadline);
+    if (this.mode === "bigram") return list.map((text) => bigramVector(text));
+
+    const size = clampBatchSize(batchSize);
+    const unique = [...new Set(list)];
+    const found = new Map();
+    const missing = [];
+    for (const text of unique) {
+      const cached = this._readCache(text, inputType);
+      if (cached) found.set(text, cached);
+      else missing.push(text);
+    }
+    for (let at = 0; at < missing.length; at += size) {
+      this._assertDeadline(deadline);
+      const batch = missing.slice(at, at + size);
+      const vectors = await this._requestRemote(batch, { inputType, deadline });
+      for (let i = 0; i < batch.length; i++) {
+        found.set(batch[i], vectors[i]);
+        this._writeCache(batch[i], inputType, vectors[i]);
+      }
+    }
+    return list.map((text) => found.get(text));
   }
 }
 
-// 混合余弦：dense 向量用标准余弦；bigram 稀疏向量用内积/范数
+// 混合余弦：dense 向量用标准余弦；bigram 稀疏向量用内积/范数。
 export function similarity(a, b) {
   if (a && a.kind === "bigram" && b && b.kind === "bigram") {
     let dot = 0;
-    // sparse 在内存中是 Map，但经 JSONL 持久化读回后是普通对象——两种都要能吃
+    // sparse 在内存中是 Map，但经 JSONL 持久化读回后是普通对象——两种都要能吃。
     const am = a.sparse instanceof Map ? a.sparse : new Map(Object.entries(a.sparse || {}));
     const bm = b.sparse instanceof Map ? b.sparse : new Map(Object.entries(b.sparse || {}));
-    for (const [g, v] of am) {
-      const w = bm.get(g);
-      if (w) dot += v * w;
+    for (const [gram, value] of am) {
+      const weight = bm.get(gram);
+      if (weight) dot += value * weight;
     }
     return dot / (a.norm * b.norm);
   }
   if (Array.isArray(a) && Array.isArray(b)) {
     let dot = 0, na = 0, nb = 0;
-    for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
-    const d = Math.sqrt(na) * Math.sqrt(nb);
-    return d === 0 ? 0 : dot / d;
+    for (let i = 0; i < a.length; i++) {
+      dot += a[i] * b[i];
+      na += a[i] * a[i];
+      nb += b[i] * b[i];
+    }
+    const denominator = Math.sqrt(na) * Math.sqrt(nb);
+    return denominator === 0 ? 0 : dot / denominator;
   }
   return 0;
 }

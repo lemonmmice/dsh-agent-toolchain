@@ -1,394 +1,1371 @@
-// dsh-memory 插件核心：索引 / 检索 / KV 记忆
+// dsh-memory 插件核心：工作区索引 / 混合检索 / 认知记忆全生命周期。
+//
+// Phase 3 起，结构化数据统一落在 MemoryStorageV2（SQLite WAL + FTS5 + Rust
+// CompactVectorStore）：
+//   · files / chunks / chunks_fts        —— 工作区索引与 BM25
+//   · memories / memories_fts / audit    —— 认知记忆、全文与审计
+//   · vectors/<project>.dshvec           —— 工作区 dense 向量
+//   · vectors/_memories.dshvec           —— 记忆 dense 向量
+//
+// 旧模块（kv.mjs / sqlite-kv.mjs / atomic-write.mjs / store.mjs 的 VectorStore）
+// 仍然保留，供 scripts/ 下的迁移与基准脚本使用；这里只做一次**只读**的旧 KV
+// 无损导入（importLegacyKvIfNeeded），绝不改写旧文件。
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from 'node:crypto';
-import { splitIntoChunks, CHUNKER_VERSION } from "./chunker.mjs";
-import { VectorStore } from "./store.mjs";
-import { KvMemory } from "./kv.mjs";
+import { createHash } from "node:crypto";
+import { splitIntoChunks, CHUNKER_VERSION, detectLanguage } from "./chunker.mjs";
+import { MemoryStorageV2 } from "./storage-v2.mjs";
 import { EmbedProvider } from "./embed-provider.mjs";
 import { findSensitive } from "./sensitive.mjs";
+import {
+  rrfFuse,
+  cognitiveActivation,
+  lexicalSimilarity,
+  tokenSetSimilarity,
+  applyDiversityAndCap,
+} from "./ranker.mjs";
+import { estimateTokens, looksLikeCodeQuery, tokenSet } from "./tokenizer.mjs";
 import { envOr } from "../../../lib/env-fallback.mjs";
 import { buildProducer } from "../../../lib/failure-provenance.mjs";
-import { createWorkerService } from '../../../lib/worker-service.mjs';
-import { createProcessService } from '../../../lib/process-service.mjs';
-import { checkTaskCancellation } from '../../../lib/process-cancellation.mjs';
+import { createWorkerService } from "../../../lib/worker-service.mjs";
+import { createProcessService } from "../../../lib/process-service.mjs";
+import { checkTaskCancellation } from "../../../lib/process-cancellation.mjs";
 
 const SKIP = new Set([".git", "node_modules", "bin", "obj", ".vs", "dist", ".venv", "packages", ".memory"]);
 
-/**
- * 索引的**时间预算**（每次 `memory_index` 调用最多跑多久）。
- *
- * ⚠ 为什么必须有（2026-09-15 用户当场报的缺陷：「每次调用 memory_index 就把自己卡死」）：
- *   `embed()` 单个请求**有** 20 秒超时（F-053），所以卡的**不是单个请求** —— 卡的是**总量**：
- *   原实现对一个目录里的**每个分块串行 `await embed()`**，没有预算、没有进度、不能续跑。
- *   一个 1 MB 的目录就有几百块，每块一次远程往返（几百 ms ~ 秒级）⇒ 一次调用就是几分钟到几十分钟。
- *   调用方（agent）在上限内等不到返回就被打断，而它拿不到任何"做到哪了"的信息 ⇒ 只能重来 ⇒ 又卡死。
- *   ⇒ 修法不是"调大超时"，是**让每次调用都有确定的上界**，并把"没做完的部分"变成**下次能接着做**。
- */
-const DEFAULT_BUDGET_MS = Math.max(5000, Number(process.env.DSH_MEMORY_INDEX_BUDGET_MS) || 60000);
-/** 并发度：串行是"卡死"的主因之一；有上界即可，别把远程 API 打爆。 */
-const DEFAULT_CONCURRENCY = Math.max(1, Math.min(16, Number(process.env.DSH_MEMORY_INDEX_CONCURRENCY) || 4));
-/** 单个文件的字节上限：**一个几十 MB 的文件能吃掉整个预算**，而它对检索的价值密度极低。超限就跳过并如实报出。 */
-const DEFAULT_MAX_FILE_BYTES = Math.max(64 * 1024, Number(process.env.DSH_MEMORY_MAX_FILE_BYTES) || 2 * 1024 * 1024);
+const CHUNK_MAX_CHARS = 800;
+const CHUNK_OVERLAP = 100;
 
+/** 认知记忆的 5 种类型。 */
+export const MEMORY_KINDS = Object.freeze(["fact", "convention", "decision", "debug", "procedural"]);
+/** 各类型的 importance 先验：约定/决策/流程比普通事实更值得保留。 */
+const DEFAULT_IMPORTANCE = Object.freeze({
+  fact: 0.5,
+  convention: 0.85,
+  decision: 0.8,
+  procedural: 0.75,
+  debug: 0.4,
+});
+
+const DEFAULT_BUDGET_MS = Math.max(5000, Number(process.env.DSH_MEMORY_INDEX_BUDGET_MS) || 60000);
+const DEFAULT_CONCURRENCY = Math.max(1, Math.min(16, Number(process.env.DSH_MEMORY_INDEX_CONCURRENCY) || 4));
+const DEFAULT_MAX_FILE_BYTES = Math.max(64 * 1024, Number(process.env.DSH_MEMORY_MAX_FILE_BYTES) || 2 * 1024 * 1024);
+/** 检索查询的 embedding 上界：远端不可用时必须能在一次工具调用的容忍范围内降级。 */
+const SEARCH_EMBED_TIMEOUT_MS = Math.max(1000, Number(process.env.DSH_MEMORY_SEARCH_EMBED_TIMEOUT_MS) || 10000);
+/** 保存记忆时 best-effort 计算 dense vector 的上界；失败不阻断保存。 */
+const SAVE_EMBED_TIMEOUT_MS = Math.max(1000, Number(process.env.DSH_MEMORY_SAVE_EMBED_TIMEOUT_MS) || 5000);
+
+function clamp01(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 0;
+  return Math.min(1, Math.max(0, number));
+}
+
+/**
+ * SQLite 写锁忙的判定：storage 的事务入口会映射成 FILE_TRANSACTION_BUSY，
+ * 但直接 UPDATE（例如 recall 的 touch）拿到的是原始 errcode 5/6。
+ * 读路径必须两种都认，否则"写锁忙"会把读也打挂。
+ */
+export function isBusyError(error) {
+  return error?.code === "FILE_TRANSACTION_BUSY"
+    || error?.errcode === 5
+    || error?.errcode === 6
+    || /database is locked|database is busy/i.test(String(error?.message || ""));
+}
+
+/** 记忆 value → 可检索/可存储的文本；对象按 JSON，循环引用则退回 String。 */
+export function memoryValueText(value) {
+  if (typeof value === "string") return value;
+  if (value == null) return "";
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? String(value) : text;
+  } catch {
+    return String(value);
+  }
+}
+
+function isoOrNull(ms) {
+  return ms == null || !Number.isFinite(Number(ms)) ? null : new Date(Number(ms)).toISOString();
+}
+
+/**
+ * 统一的记忆出参形状（向后兼容旧 KV）：
+ *   · expiresAt 同时给 ISO 字符串（旧版）与 expiresAtMs（新代码不丢精度）
+ *   · updatedAt 保持毫秒时间戳（旧版就是 Date.now()）
+ *   · expired 由当前时间现算，不落库
+ *   · history 递归装饰
+ */
+export function decorateMemory(memory, now = Date.now()) {
+  if (!memory) return null;
+  // storage 里的 expiresAt 是毫秒；如果调用方传进来的已经是 ISO 字符串（例如
+  // 装饰过的对象再次装饰），也要解析而不是 Number(ISO) → NaN。
+  const rawExpiry = memory.expiresAt;
+  const expiresAtMs = rawExpiry == null || rawExpiry === ""
+    ? null
+    : (typeof rawExpiry === "string" ? Date.parse(rawExpiry) : Number(rawExpiry));
+  const decorated = {
+    ...memory,
+    expiresAt: isoOrNull(expiresAtMs),
+    expiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : null,
+    expired: Number.isFinite(expiresAtMs) && expiresAtMs <= now,
+  };
+  if (Array.isArray(memory.history)) {
+    decorated.history = memory.history.map((row) => decorateMemory(row, now));
+  }
+  return decorated;
+}
+
+function normalizeTags(raw) {
+  const parts = typeof raw === "string"
+    ? raw.split(/[,，]/)
+    : Array.isArray(raw) ? raw : [];
+  const out = [];
+  const seen = new Set();
+  for (const part of parts) {
+    const tag = String(part ?? "").trim();
+    if (!tag || seen.has(tag)) continue;
+    seen.add(tag);
+    out.push(tag);
+  }
+  return out;
+}
+
+function normalizeByKind(byKind) {
+  const out = { fact: 0, convention: 0, decision: 0, debug: 0, procedural: 0 };
+  for (const [kind, count] of Object.entries(byKind || {})) {
+    out[kind] = Number(count) || 0;
+  }
+  return out;
+}
 
 export function defaultDataDir() {
   // 用户级配置 → 经 env-fallback（DSH 宿主是长活进程，进程环境里没有用户后来设的变量）。
-  if (envOr('DSH_MEMORY_DIR')) return envOr('DSH_MEMORY_DIR')
-  const home = envOr('DSH_HOME') || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, ".dsh") : "");
+  if (envOr("DSH_MEMORY_DIR")) return envOr("DSH_MEMORY_DIR");
+  const home = envOr("DSH_HOME") || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, ".dsh") : "");
   return path.join(home, "memory");
 }
 
+/**
+ * 写时冲突检测（同 scope、不同 key、仍在 active 的记忆）。
+ *
+ * 两个证据源：
+ *   1. FTS5 BM25 —— 词法上就高度重合（改个 key 但内容没变，最常见）；
+ *   2. dense 向量 —— 换了措辞但说的是同一件事（只在保存时算出了 query/db
+ *      向量时可用；bigram 模式或远端失败时自然降级为纯词法）。
+ *
+ * similarity = max(lexicalSimilarity, denseCosine)，阈值默认 0.65；最多返回 3 条，
+ * 只做**警示**不阻断保存 —— 保存者可能确实要记录一个"看似冲突"的新事实。
+ */
+export function detectMemoryConflicts(storage, {
+  scope = "global",
+  key,
+  value = "",
+  reason = "",
+  denseVector = null,
+  threshold = 0.65,
+} = {}) {
+  if (!storage || typeof storage.searchMemoriesBm25 !== "function") {
+    throw new TypeError("detectMemoryConflicts requires a MemoryStorageV2 instance");
+  }
+  const currentKey = String(key ?? "");
+  // 对象型 value 按 JSON 文本比较；String({}) 会退化成 "[object Object]"。
+  const valueText = memoryValueText(value);
+  const text = valueText + " " + String(reason ?? "");
+  const minimum = Number.isFinite(Number(threshold)) ? clamp01(Number(threshold)) : 0.65;
+  const candidates = new Map();
+
+  try {
+    for (const hit of storage.searchMemoriesBm25(text, { scope, limit: 20 })) {
+      if (!hit?.memory || hit.memory.key === currentKey) continue;
+      candidates.set(hit.id, { memory: hit.memory, denseCosine: 0 });
+    }
+  } catch {
+    // FTS 查询异常（空查询 / 损坏索引）不能阻断保存：退回纯向量或纯词法。
+  }
+
+  if (denseVector) {
+    try {
+      const allowedIds = storage.listEligibleMemoryIds({ scope, status: "active" });
+      for (const hit of storage.searchMemoryVectors(denseVector, 20, { allowedIds })) {
+        const score = Number(hit.score);
+        if (!Number.isFinite(score) || score <= 0) continue;
+        const existing = candidates.get(hit.id);
+        if (existing) existing.denseCosine = Math.max(existing.denseCosine, score);
+        else candidates.set(hit.id, { memory: null, denseCosine: score });
+      }
+    } catch {
+      // 维度不一致 / 空库：只靠词法，不阻断保存。
+    }
+  }
+
+  const ids = [...candidates.keys()];
+  const rows = ids.length ? storage.getMemoriesByIds(ids) : new Map();
+  const found = [];
+  for (const [id, candidate] of candidates) {
+    const memory = candidate.memory ?? rows.get(id);
+    if (!memory || memory.key === currentKey || memory.status !== "active") continue;
+    const lexical = lexicalSimilarity(
+      text,
+      String(memory.value ?? "") + " " + String(memory.reason ?? ""),
+    );
+    const similarity = Math.max(lexical, clamp01(candidate.denseCosine));
+    if (similarity < minimum) continue;
+    found.push({
+      id,
+      key: memory.key,
+      value: String(memory.value ?? "").slice(0, 500),
+      kind: memory.kind,
+      similarity: +similarity.toFixed(4),
+    });
+  }
+  found.sort((a, b) => b.similarity - a.similarity || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return found.slice(0, 3);
+}
+
+/**
+ * 工作记忆的 Token 预算装配（三层优先级）：
+ *
+ *   第 1 层：pinned 活跃记忆 + convention / procedural（当前 scope 优先于 global）
+ *   第 2 层：有 query 时，混合检索最相关的活跃记忆（dense+BM25 RRF，再乘认知激活；
+ *           同步路径没有 dense 向量时自然降级为 BM25 排名）
+ *   第 3 层：其余未过期活跃记忆，按 cognitiveActivation 降序补位
+ *
+ * 预算用 tokenizer.estimateTokens() 精确控制（tokenBudget 限制在 100..8000）；
+ * 超出预算的条目只计入 omittedCount，绝不截断半条内容。
+ *
+ * @returns {{scope:string, tokenBudget:number, usedTokens:number, omittedCount:number,
+ *            items:Array<object>, tiers:Array<object>, text:string}}
+ */
+export function assembleWorkingMemory(storage, {
+  scope = "global",
+  query = "",
+  tokenBudget = 1200,
+  includeGlobal = true,
+  now = Date.now(),
+  denseVector = null,
+} = {}) {
+  const current = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const budget = Math.max(100, Math.min(8000, Math.trunc(Number(tokenBudget) || 1200)));
+  const currentScope = String(scope || "global");
+  const scopes = [currentScope];
+  if (includeGlobal !== false && currentScope !== "global") scopes.push("global");
+
+  const memories = new Map();
+  for (const name of scopes) {
+    for (const memory of storage.listMemories({ scope: name, status: "active", includeExpired: false, limit: 1000, now: current })) {
+      memories.set(memory.id, memory);
+    }
+  }
+  const activationOf = new Map();
+  for (const memory of memories.values()) {
+    activationOf.set(memory.id, cognitiveActivation(memory, current));
+  }
+
+  const scopePriority = (memory) => (memory.scope === currentScope ? 0 : 1);
+  const tier1 = [...memories.values()]
+    .filter((memory) => memory.pinned || memory.kind === "convention" || memory.kind === "procedural")
+    .sort((a, b) => (
+      scopePriority(a) - scopePriority(b)
+      || (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
+      || activationOf.get(b.id).activation - activationOf.get(a.id).activation
+      || (b.updatedAt || 0) - (a.updatedAt || 0)
+      || String(a.id).localeCompare(String(b.id))
+    ));
+
+  const tier2 = [];
+  const queryText = String(query ?? "").trim();
+  if (queryText) {
+    const bm25Hits = [];
+    for (const name of scopes) {
+      for (const hit of storage.searchMemoriesBm25(queryText, { scope: name, status: "active", includeExpired: false, limit: 50, now: current })) {
+        if (!memories.has(hit.id)) continue;
+        bm25Hits.push({ id: hit.id, bm25Score: hit.bm25Score });
+      }
+    }
+    const denseHits = [];
+    if (denseVector) {
+      for (const name of scopes) {
+        try {
+          const allowedIds = storage.listEligibleMemoryIds({ scope: name, status: "active", includeExpired: false, now: current });
+          for (const hit of storage.searchMemoryVectors(denseVector, 50, { allowedIds })) {
+            if (!memories.has(hit.id) || !(Number(hit.score) > 0)) continue;
+            denseHits.push({ id: hit.id, score: Number(hit.score) });
+          }
+        } catch {
+          // 维度不一致/空向量库：该 scope 降级为 BM25。
+        }
+      }
+    }
+    // 跨 scope 合并前先按各路分数降序排齐，避免前一个 scope 的低分项抢占名次。
+    bm25Hits.sort((a, b) => b.bm25Score - a.bm25Score);
+    denseHits.sort((a, b) => b.score - a.score);
+    // 用与 search 相同的 RRF 公式排序，保证"工作记忆里的相关性"与
+    // memory_search 的口径一致；没有 dense 时就是纯 BM25 名次。
+    const fused = rrfFuse({
+      denseHits: denseHits.map((hit) => ({ id: hit.id, score: hit.score })),
+      bm25Hits: bm25Hits.map((hit) => ({ id: hit.id, bm25Score: hit.bm25Score })),
+      denseWeight: 1.15,
+      bm25Weight: 1.0,
+    });
+    const ordered = fused
+      .map((entry) => {
+        const memory = memories.get(entry.id);
+        if (!memory) return null;
+        const activation = activationOf.get(memory.id);
+        return {
+          memory,
+          score: entry.rrfNorm * (0.65 + 0.35 * activation.activation),
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.score - a.score || String(a.memory.id).localeCompare(String(b.memory.id)));
+    for (const entry of ordered) tier2.push(entry.memory);
+  }
+
+  const used = new Set();
+  const tier3 = [];
+  for (const memory of memories.values()) {
+    if (tier1.includes(memory) || tier2.includes(memory)) continue;
+    tier3.push(memory);
+  }
+  tier3.sort((a, b) => (
+    activationOf.get(b.id).activation - activationOf.get(a.id).activation
+    || (b.updatedAt || 0) - (a.updatedAt || 0)
+    || String(a.id).localeCompare(String(b.id))
+  ));
+
+  const header = `[dsh-memory 工作记忆] scope=${currentScope} budget=${budget}`;
+  let text = header;
+  let usedTokens = estimateTokens(text);
+  const items = [];
+  const tierMeta = [
+    { tier: 1, label: "pinned / convention / procedural", count: 0, tokens: 0 },
+    { tier: 2, label: "query relevance", count: 0, tokens: 0 },
+    { tier: 3, label: "cognitive activation", count: 0, tokens: 0 },
+  ];
+  let omittedCount = 0;
+
+  const append = (memory, tier) => {
+    used.add(memory.id);
+    const activation = activationOf.get(memory.id);
+    const item = {
+      id: memory.id,
+      scope: memory.scope,
+      key: memory.key,
+      value: memory.value,
+      kind: memory.kind,
+      pinned: memory.pinned === true,
+      importance: memory.importance,
+      confidence: memory.confidence,
+      tags: memory.tags,
+      expiresAt: isoOrNull(memory.expiresAt),
+      activation: +activation.activation.toFixed(4),
+      tier,
+    };
+    // 一条记忆压成一行：换行会破坏 Markdown 列表结构，也浪费预算。
+    const compact = String(memory.value ?? "").replace(/\s+/g, " ").trim();
+    const line = `- (${item.kind}) ${item.key}: ${compact.slice(0, 300)}`;
+    const cost = estimateTokens(line);
+    if (usedTokens + cost > budget) {
+      omittedCount++;
+      return false;
+    }
+    text += "\n" + line;
+    usedTokens += cost;
+    items.push(item);
+    tierMeta[tier - 1].count++;
+    tierMeta[tier - 1].tokens += cost;
+    return true;
+  };
+
+  for (const memory of tier1) if (!used.has(memory.id)) append(memory, 1);
+  for (const memory of tier2) if (!used.has(memory.id)) append(memory, 2);
+  for (const memory of tier3) if (!used.has(memory.id)) append(memory, 3);
+
+  if (items.length === 0) {
+    return {
+      scope: currentScope,
+      tokenBudget: budget,
+      usedTokens: 0,
+      omittedCount: memories.size,
+      items: [],
+      tiers: tierMeta,
+      text: "",
+    };
+  }
+  // 逐行估算会各自向上取整，可能比整段略大；用整段重算一次，保证报出的
+  // usedTokens 就是真实文本的估算值，且不超过预算。
+  usedTokens = estimateTokens(text);
+  return {
+    scope: currentScope,
+    tokenBudget: budget,
+    usedTokens,
+    omittedCount,
+    items,
+    tiers: tierMeta,
+    text,
+  };
+}
+
+/**
+ * 认知记忆整合（默认只预览）：
+ *   1. 已过期且超过 pruneExpiredDays 天 → expiredToArchive
+ *   2. 同 scope 内近似重复（lexicalSimilarity >= duplicateThreshold）→
+ *      胜出者按 pinned > importance > updatedAt 选，其余进 duplicatesToMerge
+ *   3. 未置顶、accessCount=0、activation<0.15 的 debug → staleToArchive
+ *
+ * dryRun=false 时逐条 archiveMemoryById，审计由 storage 写入 memory_audit。
+ */
+export function consolidateMemories(storage, {
+  scope,
+  dryRun = true,
+  pruneExpiredDays = 30,
+  duplicateThreshold = 0.78,
+  now = Date.now(),
+} = {}) {
+  const current = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const pruneDays = Number.isFinite(Number(pruneExpiredDays)) ? Math.max(0, Number(pruneExpiredDays)) : 30;
+  const threshold = Number.isFinite(Number(duplicateThreshold)) ? clamp01(Number(duplicateThreshold)) : 0.78;
+  const rows = storage.listMemories({
+    scope,
+    status: "active",
+    includeExpired: true,
+    limit: 1000,
+    now: current,
+  });
+
+  const expiredToArchive = [];
+  for (const memory of rows) {
+    // ⚠ Number(null) === 0，必须先判 null/空串；否则"永不过期"会被当成 1970 年过期。
+    if (memory.expiresAt == null || memory.expiresAt === "") continue;
+    const expiresAt = Number(memory.expiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt > current) continue;
+    const expiredDays = (current - expiresAt) / 86_400_000;
+    if (expiredDays < pruneDays) continue;
+    expiredToArchive.push({
+      id: memory.id,
+      key: memory.key,
+      scope: memory.scope,
+      expiredDays: +expiredDays.toFixed(1),
+    });
+  }
+
+  const claimed = new Set(expiredToArchive.map((entry) => entry.id));
+  const duplicatesToMerge = [];
+  const byScope = new Map();
+  for (const memory of rows) {
+    if (!byScope.has(memory.scope)) byScope.set(memory.scope, []);
+    byScope.get(memory.scope).push(memory);
+  }
+  const better = (a, b) => (
+    (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
+    || (Number(b.importance) || 0) - (Number(a.importance) || 0)
+    || (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0)
+    || String(a.id).localeCompare(String(b.id))
+  );
+  for (const group of byScope.values()) {
+    const ordered = [...group].sort(better);
+    // 预先分词：近似重复是 O(n²) 对比较，逐对重新 tokenSet 会白白放大常数。
+    const tokens = new Map(group.map((memory) => [memory.id, tokenSet(memory.value)]));
+    const assigned = new Set(claimed);
+    for (let i = 0; i < ordered.length; i++) {
+      const winner = ordered[i];
+      if (assigned.has(winner.id)) continue;
+      for (let j = i + 1; j < ordered.length; j++) {
+        const loser = ordered[j];
+        if (assigned.has(loser.id)) continue;
+        const similarity = tokenSetSimilarity(tokens.get(winner.id), tokens.get(loser.id));
+        if (similarity < threshold) continue;
+        assigned.add(loser.id);
+        duplicatesToMerge.push({
+          id: loser.id,
+          key: loser.key,
+          scope: loser.scope,
+          supersededById: winner.id,
+          supersededByKey: winner.key,
+          similarity: +similarity.toFixed(4),
+        });
+      }
+    }
+  }
+  for (const entry of duplicatesToMerge) claimed.add(entry.id);
+
+  const staleToArchive = [];
+  for (const memory of rows) {
+    if (claimed.has(memory.id)) continue;
+    if (memory.kind !== "debug" || memory.pinned || Number(memory.accessCount) !== 0) continue;
+    const activation = cognitiveActivation(memory, current).activation;
+    if (activation >= 0.15) continue;
+    staleToArchive.push({
+      id: memory.id,
+      key: memory.key,
+      scope: memory.scope,
+      activation: +activation.toFixed(4),
+    });
+  }
+
+  const preview = dryRun !== false;
+  const applied = [];
+  if (!preview) {
+    for (const entry of expiredToArchive) {
+      storage.archiveMemoryById(entry.id, { status: "archived", reason: "expired", now: current });
+      applied.push({ ...entry, action: "archive_expired" });
+    }
+    for (const entry of duplicatesToMerge) {
+      storage.archiveMemoryById(entry.id, {
+        status: "superseded",
+        supersededById: entry.supersededById,
+        reason: "duplicate",
+        now: current,
+      });
+      applied.push({ ...entry, action: "supersede_duplicate" });
+    }
+    for (const entry of staleToArchive) {
+      storage.archiveMemoryById(entry.id, { status: "archived", reason: "stale", now: current });
+      applied.push({ ...entry, action: "archive_stale" });
+    }
+  }
+
+  return {
+    dryRun: preview,
+    scope: scope ?? null,
+    scanned: rows.length,
+    pruneExpiredDays: pruneDays,
+    duplicateThreshold: threshold,
+    expiredToArchive,
+    duplicatesToMerge,
+    staleToArchive,
+    archived: applied.length,
+    applied,
+  };
+}
+
+/**
+ * 上下文增强嵌入文本（Contextual Retrieval 模式，零额外 LLM 成本）：
+ * 结构化切块会把文件切成聚焦的函数/小节，单看正文可能丢失所属文件、标题路径与类名；
+ * 嵌入前拼上路径/标题/符号前缀，让 dense 向量与 FTS5 拥有同等的上下文视野。
+ */
+export function chunkEmbeddingText(relPath, chunk) {
+  const header = [
+    relPath ? "File: " + relPath : "",
+    chunk?.headingPath ? "Section: " + chunk.headingPath : "",
+    chunk?.symbolName ? "Symbol: " + chunk.symbolName : "",
+  ].filter(Boolean).join(" | ");
+  return header ? header + "\n" + String(chunk?.text ?? "") : String(chunk?.text ?? "");
+}
+
 export class DshMemory {
-  constructor({ dataDir = null, project = "default", embedProvider = null } = {}) {
+  constructor({ dataDir = null, project = "default", embedProvider = null, quantized = undefined } = {}) {
     this.dataDir = dataDir || defaultDataDir();
     this.project = project;
+    // 量化开关的优先级：显式参数 > 环境变量 > 关闭。
+    this.quantized = quantized !== undefined ? Boolean(quantized) : process.env.DSH_MEMORY_QUANTIZED === "1";
     this.embed = embedProvider || new EmbedProvider({ cacheDir: path.join(this.dataDir, ".cache") });
-    this.store = new VectorStore(path.join(this.dataDir, "vectors"), project);
-    this.kv = new KvMemory(path.join(this.dataDir, "kv"));
+    this.storage = new MemoryStorageV2({
+      dataDir: this.dataDir,
+      project: this.project,
+      quantized: this.quantized,
+    });
+    // 旧 KV 的无损导入只做一次：失败/无旧库都不影响新库可用性。
+    try {
+      this.storage.importLegacyKvIfNeeded(path.join(this.dataDir, "kv"));
+    } catch {
+      /* best-effort：旧 KV 导入不是新库的前置条件 */
+    }
     this.readWorker = null;
     this.writeProcess = null;
     this.indexProcess = null;
   }
 
-  /**
-   * 索引**一个文件**。
-   *
-   * ★ 2026-09-15 重写（用户报「每次调用 memory_index 就把自己卡死」）—— 两条不变量：
-   *
-   *   ① **全有或全无**：这个文件的分块要么**全部**落库，要么**一块都不留**。
-   *      为什么不是"能写多少写多少"：`indexWorkspace` 的增量跳过判据是
-   *      `countPrefix("file:<路径>:<mtime>:") > 0`（只要有一块就当已索引）——
-   *      半索引的文件**会被永久跳过**，那部分内容**静默地从检索里消失**。
-   *      新分块先暂存在内存，全部成功后一次替换；预算用尽或失败时保留旧文件的完整索引。
-   *   ② **有界**：每个分块前检查 `deadline`，到点就停（返回 `deferred`），绝不"再等一会儿就完了"。
-   *      并发有上界（串行是卡死主因；但仍要有限，别把远程 API 打爆）。
-   */
-  async indexFile(filePath, relPath, rootDir, { evict = true, deadline = Infinity, concurrency = DEFAULT_CONCURRENCY, maxFileBytes = DEFAULT_MAX_FILE_BYTES, skipUnchanged = false } = {}) {
-    const st = fs.statSync(filePath);
-    if (st.size > maxFileBytes) return { chunks: 0, sensitive: [], tooBig: st.size };   // 如实报"没索引，因为太大"
-    const meta = { file: relPath, root: rootDir, mtime: st.mtimeMs, size: st.size,
-      indexedAt: new Date().toISOString(), embed: { source: this.embed.mode ?? null, version: this.embed.mode === 'bigram' ? 'bigram/1' : this.embed.model ?? null } };
-    // Keys carry the ABSOLUTE path so multiple roots can coexist and the
-    // eviction sweep can judge existence on disk instead of on "is this file
-    // part of the root being indexed right now" (which wiped other roots).
-    const prefix = "file:" + filePath + ":";
-    const text = fs.readFileSync(filePath, "utf-8");
-    const contentHash = createHash('sha256').update(text).digest('hex');
-    const indexVersion = createHash('sha256').update(JSON.stringify([
-      contentHash, CHUNKER_VERSION, this.project, this.embed.mode ?? null,
-      this.embed.model ?? null, this.embed.baseURL ?? null, this.embed.dimensions ?? this.embed.dimension ?? null,
-    ])).digest('hex');
-    const key = prefix + st.mtimeMs + '~' + indexVersion;
-    Object.assign(meta, { contentHash, indexVersion, chunkerVersion: CHUNKER_VERSION });
-    if (skipUnchanged && this.store.countPrefix(key + '#') > 0) return { chunks: 0, sensitive: [], skipped: true };
-    // Fail-closed sensitive screening on the INDEX path, not just KV save:
-    // a chunk containing a token/secret must never be embedded, because
-    // embedding may egress to a remote API.
-    const hits = findSensitive(text);
-    if (hits.length) {
-      if (evict) this.store.removePrefix(prefix);
-      return { chunks: 0, sensitive: hits.map((h) => h.name) };
-    }
-    const chunks = splitIntoChunks(text);
-    let failed = null, done = 0, cursor = 0;
-    const pendingRows = new Array(chunks.length);
-    const worker = async () => {
-      for (;;) {
-        checkTaskCancellation();
-        if (failed) return;
-        if (Date.now() >= deadline) return;                 // 预算用尽：交给下一次
-        const i = cursor++;
-        if (i >= chunks.length) return;
-        const c = chunks[i];
-        try {
-          const vector = await this.embed.embed(c.text, { deadline });
-          // Commit a whole file only after all embeddings succeed; periodic
-          // batch flushes must never persist half of a file as 'already indexed'.
-          pendingRows[i] = { id: key + "#" + c.index, vector, meta: { ...meta, chunkIndex: c.index, text: c.text }, updatedAt: Date.now() };
-          done++;
-        } catch (e) { failed = e; return; }
-      }
-    };
-    await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, chunks.length)) }, worker));
-    if (done === chunks.length && Date.now() < deadline) {
-      const after = fs.statSync(filePath);
-      if (after.mtimeMs !== st.mtimeMs || after.size !== st.size) {
-        return { chunks: 0, sensitive: [], failed: 'source file changed during indexing; retry', rolledBack: done };
-      }
-      this.store.replacePrefix(evict ? prefix : key, pendingRows);
-      return { chunks: chunks.length, sensitive: [] };
-    }
-    // Incomplete work exists only in this temporary array; previous complete
-    // chunks remain available until a successful replacement is published.
-    const removed = done;
-    if (failed && Date.now() < deadline) {
-      return { chunks: 0, sensitive: [], failed: String((failed && failed.message) || failed).slice(0, 300), rolledBack: removed };
-    }
-    return { chunks: 0, sensitive: [], deferred: true, rolledBack: removed };
+  /** 配置指纹：切块版本 + 上下文嵌入版本 + 项目 + embedding 端点/模型/维度。任一变化都必须重嵌入。 */
+  _configFingerprint() {
+    return createHash("sha256")
+      .update(JSON.stringify([
+        CHUNKER_VERSION,
+        "ctx-embed/1",
+        this.project,
+        this.embed.mode ?? null,
+        this.embed.model ?? null,
+        this.embed.baseURL ?? null,
+        this.embed.dimensions ?? null,
+      ]))
+      .digest("hex");
   }
 
   /**
-   * 索引一个目录。
+   * 索引**一个文件**。
    *
-   * ⚠ 返回里**必须**能看出"这次做到哪了、还剩多少、为什么停"（2026-09-15）：
-   *   原实现只返回 `{files, chunks, indexed, skipped, sensitiveSkipped, deleted}` ——
-   *   被预算/超时打断时，调用方看到的数字**和"全做完了"长得一模一样**（既没说没做完，也没说还剩多少）。
-   *   而"再调一次就能接着做"这件事本来天然成立（已完成的文件按 mtime 被跳过），**只是没人告诉调用方**。
+   * 两级增量跳过（force=false 时生效）：
+   *   Level 1（零读盘 fast-path）：files 表的 mtime/size 未变，且 index_version 的
+   *            配置前缀一致 → 直接 skipped，连文件内容都不读。
+   *   Level 2（内容寻址）：mtime 变了但内容 sha256 未变（例如 git checkout / touch）
+   *            → 只刷新 files.mtime_ms，零切块、零重嵌入。
+   *
+   * 安全与一致性：
+   *   · 敏感内容 fail-closed：命中即 removeFile 并返回，绝不切块/embedding；
+   *   · 远端 embedding 分批进行，超时/失败/取消都**不提交**，旧快照完整保留；
+   *   · 提交前重新 stat，索引期间源文件被改过就放弃本次提交；
+   *   · bigram 模式完全不发网络请求，denseVectors=null，由 FTS5 BM25 承担检索。
+   */
+  async indexFile(filePath, relPath, rootDir, {
+    force = false,
+    deadline = Infinity,
+    concurrency = DEFAULT_CONCURRENCY,
+    maxFileBytes = DEFAULT_MAX_FILE_BYTES,
+    // 旧签名兼容参数：evict/skipUnchanged 在 v2 里由 replaceFileChunks 与
+    // 两级跳过统一承担；保留形参避免旧调用方在解构时拿到 undefined 语义。
+    evict = true,
+    skipUnchanged = false,
+  } = {}) {
+    void evict;
+    void skipUnchanged;
+    const st = fs.statSync(filePath);
+    if (st.size > maxFileBytes) return { chunks: 0, sensitive: [], tooBig: st.size };
+
+    const fingerprint = this._configFingerprint();
+    const existing = force ? null : this.storage.getFileRecord(filePath);
+
+    // Level 1：mtime + size + 配置前缀 全部一致 → 连读盘都省掉。
+    if (!force && existing
+      && Math.abs(Number(existing.mtime_ms) - st.mtimeMs) < 1
+      && Number(existing.size_bytes) === st.size
+      && String(existing.index_version || "").startsWith(fingerprint + ":")) {
+      return { chunks: 0, sensitive: [], skipped: true, fastPath: "mtime" };
+    }
+
+    const text = fs.readFileSync(filePath, "utf-8");
+    const contentHash = createHash("sha256").update(text).digest("hex");
+    const indexVersion = fingerprint + ":" + contentHash;
+
+    // Level 2：内容没变（只是 mtime 变了）→ 只 touch 元数据，不重嵌入。
+    if (!force && existing && String(existing.index_version || "") === indexVersion) {
+      this.storage.touchFileMtime(filePath, st.mtimeMs, st.size);
+      return { chunks: 0, sensitive: [], skipped: true, touchedOnly: true };
+    }
+
+    const hits = findSensitive(text);
+    if (hits.length) {
+      // fail-closed：先清掉这个文件的旧索引，再返回；绝不进入切块/embedding。
+      this.storage.removeFile(filePath);
+      return { chunks: 0, sensitive: hits.map((hit) => hit.name) };
+    }
+
+    const chunks = splitIntoChunks(text, {
+      filePath,
+      maxChars: CHUNK_MAX_CHARS,
+      overlap: CHUNK_OVERLAP,
+    });
+
+    let denseVectors = null;
+    if (this.embed.mode !== "bigram" && chunks.length > 0) {
+      try {
+        checkTaskCancellation();
+        denseVectors = await this.embed.embedBatch(chunks.map((chunk) => chunkEmbeddingText(relPath, chunk)), {
+          inputType: "db",
+          deadline,
+          batchSize: 16,
+        });
+      } catch (error) {
+        if (Date.now() >= deadline) {
+          return { chunks: 0, sensitive: [], deferred: true, rolledBack: chunks.length };
+        }
+        return {
+          chunks: 0,
+          sensitive: [],
+          failed: String(error?.message || error).slice(0, 300),
+          rolledBack: chunks.length,
+        };
+      }
+      if (Date.now() >= deadline) {
+        return { chunks: 0, sensitive: [], deferred: true, rolledBack: chunks.length };
+      }
+    }
+
+    // 提交前复查：索引期间文件被改/被删，宁可本次不提交，也不能把旧内容
+    // 标成"已索引"——否则它会永远被增量跳过。
+    let after;
+    try {
+      after = fs.statSync(filePath);
+    } catch {
+      return { chunks: 0, sensitive: [], failed: "source file disappeared during indexing", rolledBack: chunks.length };
+    }
+    if (Math.abs(after.mtimeMs - st.mtimeMs) >= 1 || after.size !== st.size) {
+      return { chunks: 0, sensitive: [], failed: "source file changed during indexing; retry", rolledBack: chunks.length };
+    }
+
+    this.storage.replaceFileChunks({
+      absPath: filePath,
+      relPath,
+      rootDir,
+      language: chunks[0]?.language ?? detectLanguage(filePath),
+      mtimeMs: st.mtimeMs,
+      sizeBytes: st.size,
+      contentHash,
+      indexVersion,
+      indexedAt: new Date().toISOString(),
+      embedSource: this.embed.mode ?? null,
+      embedModel: this.embed.mode === "bigram" ? "bigram/1" : (this.embed.model ?? null),
+    }, chunks, denseVectors);
+
+    return { chunks: chunks.length, sensitive: [], embedded: denseVectors != null };
+  }
+
+  /**
+   * 索引一个目录（有界、可续跑）。
+   *
+   * 整个循环包在 beginVectorBatch({ flushEvery: 200 }) 里：文件级 replaceFileChunks
+   * 的向量写入只累积在 Rust 缓冲，结束时一次落盘。**删文件的清扫也必须在
+   * endVectorBatch() 之前完成** —— 否则每删一个文件都会触发一次全量重写。
    */
   async indexWorkspace(rootDir, opts = {}) {
     rootDir = path.resolve(rootDir);
     const startedAt = Date.now();
     const budgetMs = Number.isFinite(Number(opts.budgetMs)) && Number(opts.budgetMs) > 0
-      ? Math.max(1000, Number(opts.budgetMs)) : DEFAULT_BUDGET_MS;
+      ? Math.max(1000, Number(opts.budgetMs))
+      : DEFAULT_BUDGET_MS;
     const deadline = startedAt + budgetMs;
     const concurrency = Number.isFinite(Number(opts.concurrency)) && Number(opts.concurrency) > 0
-      ? Math.max(1, Math.min(16, Number(opts.concurrency))) : DEFAULT_CONCURRENCY;
+      ? Math.max(1, Math.min(16, Number(opts.concurrency)))
+      : DEFAULT_CONCURRENCY;
     const maxFileBytes = Number.isFinite(Number(opts.maxFileBytes)) && Number(opts.maxFileBytes) > 0
-      ? Number(opts.maxFileBytes) : DEFAULT_MAX_FILE_BYTES;
+      ? Number(opts.maxFileBytes)
+      : DEFAULT_MAX_FILE_BYTES;
+    const force = opts.force === true;
 
     const files = [];
     const stack = [rootDir];
     while (stack.length) {
       checkTaskCancellation();
-      const d = stack.pop();
+      const dir = stack.pop();
       let entries;
-      try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { continue; }
-      for (const e of entries) {
-        if (SKIP.has(e.name)) continue;
-        const p = path.join(d, e.name);
-        if (e.isDirectory()) stack.push(p);
-        else if (/\.(md|txt|json|yaml|yml|cs|ts|js|mjs|py|xaml|xml|html|vue|sql)$/i.test(e.name)) files.push(p);
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+      for (const entry of entries) {
+        if (SKIP.has(entry.name)) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) stack.push(full);
+        else if (/\.(md|mdx|txt|json|yaml|yml|toml|cs|csproj|ts|tsx|js|jsx|mjs|cjs|py|rs|xaml|xml|html|vue|sql)$/i.test(entry.name)) files.push(full);
       }
     }
-    files.sort();   // 定序：连续两次调用处理的是同一串文件（进度可预测、可核对）
-    let total = 0, indexed = 0, skipped = 0, sensitiveSkipped = 0;
-    let processed = 0, deferred = 0, stoppedBy = 'done';
+    files.sort(); // 定序：两次调用处理同一串文件，进度可预测、可核对
+
+    let total = 0;
+    let indexed = 0;
+    let skipped = 0;
+    let sensitiveSkipped = 0;
+    let processed = 0;
+    let deferred = 0;
+    let stoppedBy = "done";
     let stoppedIn = null;
-    const failedFiles = [], sizeSkippedFiles = [];
-    // ⚠ F-053：整段索引放进**批量模式**。原来每插一块都会"全量解析 + 重写整个 43MB 文件"，
-    //   2182 块 ⇒ 约 95GB I/O —— 这才是"慢到会被打断"的根因；而被打断又撞上非原子写 ⇒ 一次全清。
-    //   现在：Rust 缓存只在文件变化后重载，按约 200 块落盘；每个文件完整提交后才允许 flush。
-    //
-    // ⚠ 2026-09-15（本机实测）：`beginBatch()` 要**读并解析整个索引文件**（实测 59 MB / 2953 块时，
-    //   这一步本身就要一两分钟）—— 而 deadline 是从函数入口算起的**绝对时刻**，于是真机上出现过
-    //   「预算 90 秒、调用跑了 242 秒」：时间**全花在装载上**，装载完才开始干活。
-    //   所以：① 把装载耗时单独报出来（`loadMs`，让人看得见时间去哪了）；
-    //        ② **装载完先看预算还在不在** —— 不在就立刻返回，一个字都不处理
-    //           （否则调用方等的是"装载 + 一段工作"，比只等装载更没有上界）。
+    let deleted = 0;
+    let sweepMs = 0;
+    const failedFiles = [];
+    const sizeSkippedFiles = [];
+
     const loadStart = Date.now();
-    this.store.beginBatch({ flushEvery: 200 });
+    this.storage.beginVectorBatch({ flushEvery: 200 });
     const loadMs = Date.now() - loadStart;
+    let batchOpen = true;
     try {
       if (Date.now() >= deadline) {
-        stoppedBy = 'budget'; stoppedIn = 'load';   // 预算在装载阶段就用完了
-      } else
-      for (const f of files) {
-        checkTaskCancellation();
-        if (Date.now() >= deadline) { stoppedBy = 'budget'; stoppedIn = 'files'; break; }
-        const rel = path.relative(rootDir, f);
-        try {
-          const r = await this.indexFile(f, rel, rootDir, { deadline, concurrency, maxFileBytes, skipUnchanged: true });
-          processed++;
-          if (r.skipped) skipped++;
-          else if (r.tooBig) sizeSkippedFiles.push({ file: rel, bytes: r.tooBig });
-          else if (r.failed) failedFiles.push({ file: rel, error: r.failed });
-          else if (r.sensitive.length) sensitiveSkipped++;
-          else if (r.deferred) { deferred++; stoppedBy = 'budget'; break; }   // 这一个文件都没做完 ⇒ 后面的下次再说
-          else { total += r.chunks; indexed++; }
-        } catch (e) {
-          processed++;
-          failedFiles.push({ file: rel, error: String((e && e.message) || e).slice(0, 300) });
+        stoppedBy = "budget";
+        stoppedIn = "load";
+      } else {
+        for (const file of files) {
+          checkTaskCancellation();
+          if (Date.now() >= deadline) {
+            stoppedBy = "budget";
+            stoppedIn = "files";
+            break;
+          }
+          const rel = path.relative(rootDir, file);
+          try {
+            const result = await this.indexFile(file, rel, rootDir, {
+              force,
+              deadline,
+              concurrency,
+              maxFileBytes,
+            });
+            processed++;
+            if (result.skipped) skipped++;
+            else if (result.tooBig) sizeSkippedFiles.push({ file: rel, bytes: result.tooBig });
+            else if (result.failed) failedFiles.push({ file: rel, error: result.failed });
+            else if (result.sensitive.length) sensitiveSkipped++;
+            else if (result.deferred) {
+              deferred++;
+              stoppedBy = "budget";
+              break;
+            } else {
+              total += result.chunks;
+              indexed++;
+            }
+          } catch (error) {
+            processed++;
+            failedFiles.push({ file: rel, error: String(error?.message || error).slice(0, 300) });
+          }
         }
       }
-    } finally {
-      // Never report success after final publication failed. Discard pending
-      // memory changes so the next call can reload and retry committed state.
-      try { this.store.endBatch(); }
-      catch (error) { this.store.abortBatch(); throw error; }
+
+      // 批内清扫：与索引共用同一个向量事务，最后只 flush 一次。
+      const sweepStart = Date.now();
+      const swept = this.storage.sweepMissingFiles((abs) => fs.existsSync(abs));
+      deleted = swept.deletedFiles;
+      sweepMs = Date.now() - sweepStart;
+    } catch (error) {
+      batchOpen = false;
+      try { this.storage.abortVectorBatch(); } catch { /* 保留原始错误 */ }
+      throw error;
     }
-    // 清理已从磁盘删除的文件的陈旧分块。判定只看"磁盘上文件是否还存在"，
-    // 与当前索引的根无关——索引 B 仓库不再清掉 A 仓库的块。
-    // 兼容护栏：旧版（升级前）的键存的是相对路径，isAbsolute 为 false——
-    // 这类旧键一律不动（孤儿块无害），绝不误删。
-    let deleted = 0;
-    const sweepStart = Date.now();
-    const checkedFiles = new Set();
-    for (const id of this.store.ids()) {
-      const i = id.lastIndexOf(":");
-      if (i <= "file:".length) continue;
-      const p = id.slice(0, i);
-      if (!p.startsWith("file:")) continue;
-      const abs = p.slice("file:".length);
-      if (!path.isAbsolute(abs)) continue;
-      if (checkedFiles.has(abs)) continue;
-      checkedFiles.add(abs);
-      if (!fs.existsSync(abs)) deleted += this.store.removePrefix(p + ":");
+    if (batchOpen) {
+      try {
+        this.storage.endVectorBatch();
+      } catch (error) {
+        try { this.storage.abortVectorBatch(); } catch { /* 保留原始错误 */ }
+        throw error;
+      }
     }
-    const sweepMs = Date.now() - sweepStart;
+
     const remaining = Math.max(0, files.length - processed);
     const elapsedMs = Date.now() - startedAt;
     return {
-      files: files.length, chunks: total, indexed, skipped, sensitiveSkipped, deleted,   // 原有字段（兼容）
-      processedFiles: processed, remainingFiles: remaining, deferredFiles: deferred,
-      failedFiles, sizeSkippedFiles, stoppedBy, stoppedIn, budgetMs, concurrency,
-      loadMs, sweepMs, elapsedMs,   // 时间去哪了：装载 / 收尾清扫 / 总计
-      nextStep: (stillWork => stillWork
-        ? '**本次没做完**（' + (stoppedBy === 'budget' ? '到了时间预算 ' + budgetMs + 'ms' : '有中断') +
-          (stoppedIn === 'load' ? '，而且**预算是花在装载索引上的**（loadMs=' + loadMs + '）' : '') +
-          '）：还剩 ' + remaining +
-          ' 个文件。**再调一次 memory_index(同一个 path) 就能接着做** —— 内容、模型与切块版本均未变的文件会被跳过；' +
-          '想一次多做一些可以传更大的 budgetMs（或设 DSH_MEMORY_INDEX_BUDGET_MS）。' +
-          (stoppedIn === 'load' ? '⚠ 本次预算在装载阶段用尽；同进程下次可复用缓存，冷启动时可调大 budgetMs 或拆小索引目录。' : '')
-        : '本次已处理完全部文件。')(remaining > 0 || deferred > 0 || failedFiles.length > 0),
+      files: files.length,
+      chunks: total,
+      indexed,
+      skipped,
+      sensitiveSkipped,
+      deleted,
+      processedFiles: processed,
+      remainingFiles: remaining,
+      deferredFiles: deferred,
+      failedFiles,
+      sizeSkippedFiles,
+      stoppedBy,
+      stoppedIn,
+      budgetMs,
+      concurrency,
+      loadMs,
+      sweepMs,
+      elapsedMs,
+      nextStep: (stillWork => (stillWork
+        ? "**本次没做完**（" + (stoppedBy === "budget" ? "到了时间预算 " + budgetMs + "ms" : "有中断")
+          + (stoppedIn === "load" ? "，而且**预算是花在装载索引上的**（loadMs=" + loadMs + "）" : "")
+          + "）：还剩 " + remaining
+          + " 个文件。**再调一次 memory_index(同一个 path) 就能接着做** —— 内容、模型与切块版本均未变的文件会被跳过；"
+          + "想一次多做一些可以传更大的 budgetMs（或设 DSH_MEMORY_INDEX_BUDGET_MS）。"
+          + (stoppedIn === "load" ? "⚠ 本次预算在装载阶段用尽；同进程下次可复用缓存，冷启动时可调大 budgetMs 或拆小索引目录。" : "")
+        : "本次已处理完全部文件。"))(remaining > 0 || deferred > 0 || failedFiles.length > 0),
+    };
+  }
+
+  /** 检索权重：代码符号查询更信 BM25（精确 token），自然语言更信 dense。 */
+  _searchWeights(query) {
+    const code = looksLikeCodeQuery(query);
+    return code
+      ? { codeQuery: true, bm25Weight: 1.35, denseWeight: 1.0 }
+      : { codeQuery: false, bm25Weight: 1.0, denseWeight: 1.15 };
+  }
+
+  /**
+   * 混合检索（单一实现已下沉到 read-worker）：主进程只负责 embedding、
+   * 语义降级与磁盘新鲜度校验，打分/融合/MMR 在 worker 里用 ranker.mjs 完成。
+   *
+   * @returns {{hits:Array, freshness:object, effectiveMode:string,
+   *            requestedMode:string, fallbackReason:string|null, weights:object}}
+   */
+  async searchDetailed(query, k = 5, options = {}) {
+    const settings = options || {};
+    const domain = settings.domain ?? "all";
+    if (!["all", "workspace", "memory"].includes(domain)) {
+      throw new TypeError("domain must be 'all', 'workspace' or 'memory'");
+    }
+    const requestedMode = ["hybrid", "vector", "bm25"].includes(settings.mode) ? settings.mode : "hybrid";
+    const limit = Math.max(1, Math.min(50, Math.trunc(Number(k) || 5)));
+    const emptyFreshness = { indexedSnapshot: true, staleFiles: [], deletedFiles: [], note: null };
+    const queryText = String(query ?? "");
+    if (!queryText.trim()) {
+      return {
+        hits: [],
+        freshness: emptyFreshness,
+        effectiveMode: requestedMode === "bm25" ? "bm25" : requestedMode,
+        requestedMode,
+        fallbackReason: "empty query",
+        weights: this._searchWeights(queryText),
+      };
+    }
+
+    let effectiveMode = requestedMode;
+    let fallbackReason = null;
+    let vector = null;
+    if (requestedMode !== "bm25") {
+      if (this.embed.mode === "bigram") {
+        // 本地 bigram 没有任何 dense 向量；强制走 BM25，绝不为查询发网络请求。
+        effectiveMode = "bm25";
+        fallbackReason = "本地 bigram 模式没有 dense 向量，自动使用 BM25 词法检索";
+      } else {
+        try {
+          vector = await this.embed.embed(queryText, {
+            inputType: "query",
+            deadline: Date.now() + SEARCH_EMBED_TIMEOUT_MS,
+          });
+        } catch (error) {
+          if (requestedMode === "hybrid") {
+            effectiveMode = "bm25";
+            fallbackReason = String(error?.message || error);
+          } else {
+            throw new Error("vector search unavailable: " + String(error?.message || error));
+          }
+        }
+      }
+    }
+
+    const weights = this._searchWeights(queryText);
+    const payload = {
+      action: "search",
+      query: queryText,
+      vector,
+      limit,
+      options: {
+        domain,
+        scope: settings.scope,
+        kind: settings.kind,
+        pathPrefix: settings.pathPrefix,
+        rootDir: settings.rootDir,
+        language: settings.language,
+        includeExpired: settings.includeExpired === true,
+        effectiveMode,
+        maxPerFile: settings.maxPerFile,
+        mmrLambda: settings.mmrLambda,
+        denseWeight: weights.denseWeight,
+        bm25Weight: weights.bm25Weight,
+      },
+    };
+
+    let result;
+    try {
+      result = (await this.readService().call(payload)).value;
+    } catch (error) {
+      // 维度不一致等 worker 侧 dense 失败：hybrid 仍可降级为 BM25，不把整次
+      // 检索打崩；vector 模式则必须如实失败（用户明确只要向量结果）。
+      if (requestedMode === "hybrid" && effectiveMode !== "bm25") {
+        fallbackReason = "dense retrieval failed: " + String(error?.message || error);
+        payload.vector = null;
+        payload.options.effectiveMode = "bm25";
+        result = (await this.readService().call(payload)).value;
+        effectiveMode = "bm25";
+      } else {
+        throw error;
+      }
+    }
+
+    const rawHits = Array.isArray(result) ? result : (Array.isArray(result?.hits) ? result.hits : []);
+    const hits = rawHits.map((hit) => this._finalizeHit(hit));
+    const freshness = this._freshness(hits);
+    return {
+      hits,
+      freshness,
+      effectiveMode,
+      requestedMode,
+      fallbackReason: fallbackReason ?? result?.fallbackReason ?? null,
+      weights,
+    };
+  }
+
+  /** 截断长片段、保留原始长度，并把最终分同步进 scoreBreakdown。 */
+  _finalizeHit(hit) {
+    const meta = { ...(hit?.meta || {}) };
+    const rawText = typeof meta.text === "string" ? meta.text : "";
+    const textLength = Number.isFinite(Number(meta.textLength)) ? Number(meta.textLength) : rawText.length;
+    if (rawText.length > 800) {
+      meta.text = rawText.slice(0, 800) + (hit?.sourceType === "memory"
+        ? "…（记忆内容已截断）"
+        : "…（片段已截断，需要全文请直接读该文件）");
+      meta.truncated = true;
+    } else {
+      meta.truncated = false;
+    }
+    meta.textLength = textLength;
+    const score = Number.isFinite(Number(hit?.score))
+      ? Math.round(Number(hit.score) * 10000) / 10000
+      : hit?.score;
+    return {
+      ...hit,
+      score,
+      meta,
+      scoreBreakdown: { ...(hit?.scoreBreakdown || {}), final: score },
     };
   }
 
   /**
-   * 语义检索。
-   *
-   * ⚠ **返回里不带向量**（2026-09-11 真机自查）：`store.search` 的每一行都含 1536 维浮点向量，
-   * 而 MCP 面是 `jtext()` **直出原始对象**的 —— 一次 k=5 的检索会往 agent 的上下文里塞约 5×1536 个数
-   * （几万字符），真正的信息（文件、片段、分数）被淹没。agent 用不上向量，这里一律剥掉，
-   * 只留 `id / score / meta`，并给 `text` 设一个上限（片段本来就是给人读的）。
+   * 索引新鲜度：命中文本来自索引快照，源文件可能已被修改/删除。
+   * 拿 files.mtime_ms 与磁盘当前 mtime 比 —— 超过 1 秒即视为"索引后被动过"。
    */
-  async search(query, k = 5) {
-    const { hits } = await this.searchDetailed(query, k);
+  _freshness(hits) {
+    const stale = [];
+    const gone = [];
+    for (const hit of hits) {
+      if (hit?.sourceType !== "workspace") continue;
+      const root = hit?.meta?.root;
+      const file = hit?.meta?.file;
+      if (!root || !file) continue;
+      let stat;
+      try {
+        stat = fs.statSync(path.join(root, file));
+      } catch {
+        gone.push(file);
+        continue;
+      }
+      if (Number.isFinite(Number(hit.meta.mtime)) && Math.abs(stat.mtimeMs - Number(hit.meta.mtime)) > 1000) {
+        stale.push(file);
+      }
+    }
+    const staleFiles = [...new Set(stale)];
+    const deletedFiles = [...new Set(gone)];
+    return {
+      indexedSnapshot: true,
+      staleFiles,
+      deletedFiles,
+      note: (staleFiles.length || deletedFiles.length)
+        ? "⚠ 命中来自**索引快照**，但源文件已变化："
+          + (staleFiles.length ? staleFiles.length + " 个文件**在索引之后被改过**（" + staleFiles.slice(0, 3).join("、") + (staleFiles.length > 3 ? " 等" : "") + "）" : "")
+          + (staleFiles.length && deletedFiles.length ? "；" : "")
+          + (deletedFiles.length ? deletedFiles.length + " 个文件**已不存在**" : "")
+          + " —— **返回的片段可能是旧内容**，不要直接当成现状引用。下一步：对该目录重跑 memory_index 后重新检索。"
+        : null,
+    };
+  }
+
+  async search(query, k = 5, options = {}) {
+    const { hits } = await this.searchDetailed(query, k, options);
     return hits;
   }
 
   /**
-   * 带**索引新鲜度**的检索（两个面都用它；`search()` 保持返回数组不变，避免破坏既有调用方）。
+   * 校验并规范化 remember 元数据。
    *
-   * 为什么必须回答"索引是不是旧的"（2026-09-12「用户可见结论的最坏情况」主题实测，最后一条）：
-   *   改文件后**不重索引**再检索，命中的 3 条**全是旧内容**（文本里根本没有新 token），而返回里
-   *   没有任何字段提示"这是索引里的旧快照" ⇒ agent 会把**过期内容当现状引用** ——
-   *   这比"没命中"更危险（没命中至少会促使人去查）。
-   *   索引本来就存了 `meta.mtime`（增量跳过靠它），所以可以**精确**判断：拿命中文件在索引时的 mtime
-   *   与磁盘现在的 mtime 比 —— 变了 / 文件没了，就如实标出来。
+   * value 与 reason 都做 fail-closed 敏感串拦截；value 可能是对象，按 JSON
+   * 文本扫描（String(object) 会漏掉真实内容）。
    */
-  async searchDetailed(query, k = 5) {
-    const qv = await this.embed.embed(query);
-    const { value: hits } = await this.readService().call({ action: 'search', vector: qv, limit: k });
-    const out = hits.map(({ vector, ...rest }) => {
-      const o = { ...rest, score: typeof rest.score === 'number' ? Math.round(rest.score * 10000) / 10000 : rest.score };
-      o.meta = { ...o.meta, truncated: false, textLength: typeof o.meta?.text === 'string' ? o.meta.text.length : 0 };
-      if (o.meta && typeof o.meta.text === 'string' && o.meta.text.length > 800) {
-        o.meta = { ...o.meta, text: o.meta.text.slice(0, 800) + '…（片段已截断，需要全文请直接读该文件）', truncated: true };
-      }
-      return o;
-    });
-    const stale = [];
-    const gone = [];
-    for (const h of out) {
-      const meta = h.meta || {};
-      if (!meta.root || !meta.file) continue;
-      let now;
-      try { now = fs.statSync(path.join(meta.root, meta.file)); } catch { gone.push(meta.file); continue; }
-      if (Number.isFinite(Number(meta.mtime)) && Math.abs(now.mtimeMs - Number(meta.mtime)) > 1000) stale.push(meta.file);
+  rememberMetadata(value, {
+    kind = "fact",
+    reason = "",
+    ttlDays,
+    source,
+    importance,
+    confidence,
+    tags,
+    pinned = false,
+    supersedes,
+  } = {}) {
+    const normalizedKind = String(kind || "fact");
+    if (!MEMORY_KINDS.includes(normalizedKind)) {
+      throw new Error("kind must be one of " + MEMORY_KINDS.join(", "));
     }
-    const uniq = (a) => [...new Set(a)];
-    const staleFiles = uniq(stale);
-    const goneFiles = uniq(gone);
+    const reasonText = String(reason ?? "");
+    if ([...reasonText].length > 200) {
+      throw new Error("reason must be a string of at most 200 characters");
+    }
+    if (ttlDays !== undefined && (typeof ttlDays !== "number" || !Number.isFinite(ttlDays) || ttlDays < 0)) {
+      throw new Error("ttlDays must be a non-negative, finite expiry interval");
+    }
+    const days = ttlDays === undefined ? (normalizedKind === "debug" ? 14 : 0) : ttlDays;
+    const now = Date.now();
+    const expiresAtMs = days === 0 ? null : now + days * 86400000;
+    if (expiresAtMs !== null && expiresAtMs > 8640000000000000) {
+      throw new Error("ttlDays must be a non-negative, finite expiry interval");
+    }
+
+    const importanceValue = importance === undefined
+      ? DEFAULT_IMPORTANCE[normalizedKind]
+      : Number(importance);
+    if (!Number.isFinite(importanceValue) || importanceValue < 0 || importanceValue > 1) {
+      throw new Error("importance must be a number between 0 and 1");
+    }
+    const confidenceValue = confidence === undefined ? 0.8 : Number(confidence);
+    if (!Number.isFinite(confidenceValue) || confidenceValue < 0 || confidenceValue > 1) {
+      throw new Error("confidence must be a number between 0 and 1");
+    }
+
+    let scannedValue;
+    try {
+      scannedValue = memoryValueText(value);
+    } catch {
+      scannedValue = String(value ?? "");
+    }
+    const hits = [...findSensitive(scannedValue), ...findSensitive(reasonText)];
+    if (hits.length) {
+      const names = [...new Set(hits.map((hit) => hit.name))].join(", ");
+      throw new Error("value/reason contains sensitive content (" + names + ") — rewrite without tokens/keys and retry");
+    }
+
     return {
-      hits: out,
-      freshness: {
-        indexedSnapshot: true,
-        staleFiles,
-        deletedFiles: goneFiles,
-        note: (staleFiles.length || goneFiles.length)
-          ? '⚠ 命中来自**索引快照**，但源文件已变化：' +
-            (staleFiles.length ? staleFiles.length + ' 个文件**在索引之后被改过**（' + staleFiles.slice(0, 3).join('、') + (staleFiles.length > 3 ? ' 等' : '') + '）' : '') +
-            (staleFiles.length && goneFiles.length ? '；' : '') +
-            (goneFiles.length ? goneFiles.length + ' 个文件**已不存在**' : '') +
-            ' —— **返回的片段可能是旧内容**，不要直接当成现状引用。下一步：对该目录重跑 memory_index 后重新检索。'
-          : null,
-      },
+      kind: normalizedKind,
+      reason: reasonText,
+      tags: normalizeTags(tags),
+      importance: importanceValue,
+      confidence: confidenceValue,
+      pinned: pinned === true,
+      supersedesId: supersedes ? String(supersedes) : null,
+      source: source || buildProducer({ runtime: "memory" }),
+      expiresAt: isoOrNull(expiresAtMs),
+      expiresAtMs,
+      ttlDays: days,
     };
   }
 
-  remember(key, value, scope = "global", { kind = 'fact', reason = '', ttlDays, source } = {}) {
-    return this.kv.save(key, value, scope, this.rememberMetadata(value, { kind, reason, ttlDays, source }));
+  /** 同步保存：没有远端向量，冲突检测只靠 BM25 + 词法（仍然可用）。 */
+  _saveNow(key, value, scope, metadata, denseVector) {
+    const valueText = memoryValueText(value);
+    const conflicts = detectMemoryConflicts(this.storage, {
+      scope,
+      key,
+      value: valueText,
+      reason: metadata.reason,
+      denseVector,
+    });
+    const saved = this.storage.saveMemory({
+      scope,
+      key,
+      value: valueText,
+      kind: metadata.kind,
+      reason: metadata.reason,
+      tags: metadata.tags,
+      importance: metadata.importance,
+      confidence: metadata.confidence,
+      pinned: metadata.pinned,
+      expiresAt: metadata.expiresAtMs,
+      source: metadata.source,
+      supersedesId: metadata.supersedesId,
+      denseVector,
+    });
+    return {
+      ...decorateMemory(saved),
+      potentialConflicts: conflicts,
+      supersededIds: Array.isArray(saved.supersededIds) ? saved.supersededIds : [],
+    };
   }
 
-  rememberMetadata(value, { kind = 'fact', reason = '', ttlDays, source } = {}) {
-    if (!['fact', 'convention', 'debug'].includes(kind)) throw new Error('kind must be fact, convention or debug');
-    if (typeof reason !== 'string' || [...reason].length > 200) throw new Error('reason must be a string of at most 200 characters');
-    const days = ttlDays === undefined ? (kind === 'debug' ? 14 : 0) : ttlDays;
-    if (typeof days !== 'number' || !Number.isFinite(days) || days < 0 || days * 86400000 + Date.now() > 8640000000000000) throw new Error('ttlDays must be a non-negative, finite expiry interval');
-    const expiresAt = days === 0 ? null : new Date(Date.now() + days * 86400000).toISOString();
-    const hits = findSensitive(String(value));
-    if (hits.length) {
-      throw new Error("value contains sensitive content (" + hits.map(h => h.name).join(", ") + ") — rewrite without tokens/keys and retry");
+  remember(key, value, scope = "global", options = {}) {
+    const metadata = this.rememberMetadata(value, options);
+    return this._saveNow(key, value, scope, metadata, null);
+  }
+
+  /**
+   * 异步保存（跨进程写）：best-effort 用 `inputType: 'db'` 在 5 秒内拿到 dense
+   * vector；失败不阻断保存（denseVector=null），保证"存得下"优先于"存得全"。
+   * 冲突检测与写入都在 write-process 里完成。
+   */
+  async rememberAsync(key, value, scope = "global", options = {}) {
+    const metadata = this.rememberMetadata(value, options);
+    let denseVector = null;
+    if (this.embed.mode !== "bigram") {
+      try {
+        const valueText = memoryValueText(value);
+        const embedText = [key, valueText, metadata.reason, metadata.tags.join(" ")].filter(Boolean).join("\n");
+        const vector = await this.embed.embed(embedText, {
+          inputType: "db",
+          deadline: Date.now() + SAVE_EMBED_TIMEOUT_MS,
+        });
+        if (Array.isArray(vector)) denseVector = vector;
+      } catch {
+        denseVector = null; // best-effort：失败就退化为纯词法记忆
+      }
     }
-    return { kind, reason, source: source || buildProducer({ runtime: 'memory' }), expiresAt };
+    return (await this.writeService().call({
+      action: "save",
+      key,
+      value: memoryValueText(value),
+      scope,
+      metadata,
+      denseVector,
+    })).value;
   }
-  recall(key, scope = "global") {
-    const row = this.kv.get(key, scope);
-    return row ? { ...row, expired: Boolean(row.expiresAt && Date.parse(row.expiresAt) <= Date.now()) } : null;
+
+  recall(key, scope = "global", { includeHistory = false, touch = true } = {}) {
+    let memory;
+    try {
+      memory = this.storage.getActiveMemory(key, scope, { touch, includeHistory });
+    } catch (error) {
+      // 写锁忙时不能让"读"失败：放弃 touch，重试一次纯读。
+      if (touch && isBusyError(error)) {
+        memory = this.storage.getActiveMemory(key, scope, { touch: false, includeHistory });
+      } else {
+        throw error;
+      }
+    }
+    return decorateMemory(memory);
   }
-  memories(scope) { return this.kv.all(scope); }
-  forget(key, scope = "global") { return this.kv.forget(key, scope); }
+
+  async recallAsync(key, scope = "global", options = {}) {
+    return (await this.readService().call({
+      action: "recall",
+      key,
+      scope,
+      includeHistory: options.includeHistory === true,
+      touch: options.touch !== false,
+    })).value;
+  }
+
+  listMemories(opts = {}) {
+    return this.storage.listMemories(opts).map((memory) => decorateMemory(memory));
+  }
+
+  async listMemoriesAsync(opts = {}) {
+    return (await this.readService().call({ action: "list", options: opts })).value;
+  }
+
+  /** 旧版 `memories(scope)` 兼容：返回该 scope 的全部记忆（含历史/过期）。 */
+  memories(scope) {
+    return this.listMemories({ scope, status: null, includeExpired: true, limit: 1000 });
+  }
+
+  assembleContext(opts = {}) {
+    return assembleWorkingMemory(this.storage, opts);
+  }
+
+  async assembleContextAsync(opts = {}) {
+    const query = String(opts.query ?? "");
+    let denseVector = null;
+    if (query.trim() && this.embed.mode !== "bigram") {
+      try {
+        const vector = await this.embed.embed(query, {
+          inputType: "query",
+          deadline: Date.now() + SEARCH_EMBED_TIMEOUT_MS,
+        });
+        if (Array.isArray(vector)) denseVector = vector;
+      } catch {
+        denseVector = null; // 降级为 BM25 相关性
+      }
+    }
+    return (await this.readService().call({
+      action: "context",
+      options: { ...opts, query, denseVector },
+    })).value;
+  }
+
+  consolidate(opts = {}) {
+    return consolidateMemories(this.storage, opts);
+  }
+
+  async consolidateAsync(opts = {}) {
+    return (await this.writeService().call({
+      action: "consolidate",
+      scope: opts.scope,
+      dryRun: opts.dryRun !== false,
+      pruneExpiredDays: opts.pruneExpiredDays,
+      duplicateThreshold: opts.duplicateThreshold,
+    })).value;
+  }
+
+  forget(key, scope = "global", { hard = false } = {}) {
+    return this.storage.forgetMemory(key, scope, { hard });
+  }
+
+  async forgetAsync(key, scope = "global", options = {}) {
+    return (await this.writeService().call({
+      action: "forget",
+      key,
+      scope,
+      hard: options.hard === true,
+    })).value;
+  }
 
   writeService() {
-    if (!this.writeProcess) this.writeProcess = createProcessService(new URL('./write-process.mjs', import.meta.url), { args: [path.join(this.dataDir, 'kv')] });
+    if (!this.writeProcess) {
+      this.writeProcess = createProcessService(new URL("./write-process.mjs", import.meta.url), {
+        args: [this.dataDir, this.project, this.quantized ? "1" : "0"],
+      });
+    }
     return this.writeProcess;
   }
 
-  async rememberAsync(key, value, scope = 'global', options = {}) {
-    const metadata = this.rememberMetadata(value, options);
-    return (await this.writeService().call({ action: 'save', key, value, scope, metadata })).value;
-  }
-
-  async forgetAsync(key, scope = 'global') {
-    return (await this.writeService().call({ action: 'forget', key, scope })).value;
-  }
-
   async indexWorkspaceAsync(root, options = {}) {
-    if (!this.indexProcess) this.indexProcess = createProcessService(new URL('./index-process.mjs', import.meta.url));
+    if (!this.indexProcess) {
+      this.indexProcess = createProcessService(new URL("./index-process.mjs", import.meta.url));
+    }
     const budgetMs = Math.max(1000, Math.min(3600000, Number(options.budgetMs) || DEFAULT_BUDGET_MS));
-    const config = { dataDir: this.dataDir, project: this.project, apiKey: this.embed.apiKey, cacheDir: this.embed.cacheDir,
-      mode: this.embed.mode, model: this.embed.model, baseURL: this.embed.baseURL };
-    return (await this.indexProcess.call({ config, path: root, options: { budgetMs, concurrency: options.concurrency, maxFileBytes: options.maxFileBytes } }, { deadlineMs: budgetMs + 60000 })).value;
+    const config = {
+      dataDir: this.dataDir,
+      project: this.project,
+      apiKey: this.embed.apiKey,
+      cacheDir: this.embed.cacheDir,
+      provider: this.embed.mode,
+      mode: this.embed.mode,
+      model: this.embed.model,
+      baseURL: this.embed.baseURL,
+      dimensions: this.embed.dimensions ?? null,
+      quantized: this.quantized,
+    };
+    const callOptions = { budgetMs, concurrency: options.concurrency, maxFileBytes: options.maxFileBytes, force: options.force === true };
+    return (await this.indexProcess.call({ config, path: root, options: callOptions }, { deadlineMs: budgetMs + 60000 })).value;
   }
-
-  close() { this.closeReadWorker(); this.writeProcess?.close(); this.indexProcess?.close(); this.indexProcess = null; this.writeProcess = null; this.kv.close(); }
 
   readService() {
-    if (!this.readWorker) this.readWorker = createWorkerService(new URL('./read-worker.mjs', import.meta.url), {
-      workerData: { dataDir: this.dataDir, project: this.project },
-    });
+    if (!this.readWorker) {
+      this.readWorker = createWorkerService(new URL("./read-worker.mjs", import.meta.url), {
+        workerData: { dataDir: this.dataDir, project: this.project, quantized: this.quantized },
+      });
+    }
     return this.readWorker;
   }
 
-  closeReadWorker() { this.readWorker?.close(); this.readWorker = null; }
+  closeReadWorker() {
+    this.readWorker?.close();
+    this.readWorker = null;
+  }
 
-  async recallAsync(key, scope = 'global') {
-    return (await this.readService().call({ action: 'recall', key, scope })).value;
+  /** 毫秒级汇总（同步版，直接读本进程的 SQLite/向量 store）。 */
+  status() {
+    const stats = this.storage.stats(this.project);
+    return this._decorateStatus(stats, null);
   }
 
   async statusAsync() {
-    const { value, timing } = await this.readService().call({ action: 'status' });
-    return { ...value, ...this.embeddingStatus(), project: this.project, dataDir: this.dataDir, timing };
+    const { value, timing } = await this.readService().call({ action: "status" });
+    return this._decorateStatus(value, timing);
   }
 
-  status() {
+  _decorateStatus(stats, timing) {
     return {
-      project: this.project,
-      chunks: this.store.count(),
-      ...this.kv.stats(),
-      dataDir: this.dataDir,
+      chunks: Number(stats?.chunks) || 0,
+      kvEntries: Number(stats?.kvEntries) || 0,
+      byKind: normalizeByKind(stats?.byKind),
+      expired: Number(stats?.expired) || 0,
+      files: Number(stats?.files) || 0,
+      byStatus: stats?.byStatus || {},
+      storageEngine: "sqlite-fts5+dshvec",
+      vectorStats: stats?.vectorStats ?? null,
+      memoryVectorStats: stats?.memoryVectorStats ?? null,
+      dbBytes: Number(stats?.dbBytes) || 0,
       ...this.embeddingStatus(),
+      project: this.project,
+      dataDir: this.dataDir,
+      ...(timing ? { timing } : {}),
     };
   }
 
+  /** embedding 后端与**数据去向**：openai/minimax 都走远端，bigram 才是本地。 */
   embeddingStatus() {
+    const mode = this.embed.mode;
+    const endpoint = mode === "minimax"
+      ? "remote (api.minimax.chat)"
+      : mode === "openai"
+        ? "remote (" + (this.embed.baseURL || "unknown endpoint") + ")"
+        : "local";
     return {
       embed: this.embed.label,
-      embedEndpoint: this.embed.mode === "minimax" ? "remote (api.minimax.chat)" : "local",
-      note: this.embed.mode === "minimax"
-        ? "embedding runs on a REMOTE API: indexed file chunks leave this machine. Unset the MiniMax API key to force local bigram mode."
-        : "embeddings are computed locally (bigram fallback).",
+      embedEndpoint: endpoint,
+      note: mode === "bigram"
+        ? "embeddings are computed locally (bigram fallback)."
+        : "embedding runs on a REMOTE API: indexed file chunks and search queries leave this machine. Unset the API key to force local bigram mode.",
     };
+  }
+
+  close() {
+    this.closeReadWorker();
+    this.writeProcess?.close();
+    this.writeProcess = null;
+    this.indexProcess?.close();
+    this.indexProcess = null;
+    this.storage.close();
   }
 }

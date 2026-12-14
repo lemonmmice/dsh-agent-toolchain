@@ -1,5 +1,10 @@
 # Memory vector store Rust migration
 
+> **v1.0 update (2026-12):** this document describes the v0.3 JSONL `MemoryStore`.
+> `dsh-memory` v1.0 now uses `CompactVectorStore` (`.dshvec`) plus SQLite FTS5; see
+> [memory-architecture.md](./memory-architecture.md). The old `MemoryStore` is retained for
+> migration and benchmark scripts only.
+
 Validated locally on Windows x64 with Node.js 24.15.0 and Rust 1.98.1.
 
 ## Scope

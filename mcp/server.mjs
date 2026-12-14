@@ -1222,11 +1222,67 @@ server.tool(
 
 // ---------------------------------------------------------------- memory
 
+/** 检索命中 → MCP 面紧凑视图（不含向量；长文本截到 400 字）。 */
+function memoryHitView(hit) {
+  const breakdown = hit?.scoreBreakdown || {}
+  if (hit?.sourceType === 'memory') {
+    const row = hit.memory || {}
+    const value = String(row.value ?? '')
+    return {
+      sourceType: 'memory',
+      id: hit.id,
+      score: hit.score,
+      scope: row.scope,
+      key: row.key,
+      kind: row.kind,
+      value: value.slice(0, 400),
+      truncated: value.length > 400,
+      textLength: value.length,
+      pinned: row.pinned === true,
+      importance: row.importance,
+      confidence: row.confidence,
+      expiresAt: row.expiresAt == null || row.expiresAt === ''
+        ? null
+        : (typeof row.expiresAt === 'string' ? row.expiresAt : new Date(Number(row.expiresAt)).toISOString()),
+      scoreBreakdown: breakdown,
+    }
+  }
+  const meta = hit?.meta || {}
+  const text = String(meta.text ?? '')
+  return {
+    sourceType: 'workspace',
+    root: meta.root ?? null,
+    file: meta.file,
+    chunk: meta.chunkIndex,
+    startLine: meta.startLine,
+    endLine: meta.endLine,
+    symbolName: meta.symbolName,
+    symbolKind: meta.symbolKind,
+    headingPath: meta.headingPath,
+    language: meta.language,
+    score: hit?.score,
+    text: text.slice(0, 400),
+    truncated: meta.truncated === true || text.length > 400,
+    textLength: meta.textLength ?? text.length,
+    contentHash: meta.contentHash ?? null,
+    indexVersion: meta.indexVersion ?? null,
+    indexedAt: meta.indexedAt ?? null,
+    embed: meta.embed ?? null,
+    mtime: meta.mtime ?? null,
+    scoreBreakdown: breakdown,
+  }
+}
+
 server.tool(
   'memory_index',
   mcpDescription('memory_index'),
   mcpShape('memory_index'),
-  async (args) => jtext(await mem().indexWorkspaceAsync(args.path, { budgetMs: args.budgetMs }))
+  async (args) => jtext(await mem().indexWorkspaceAsync(args.path, {
+    budgetMs: args.budgetMs,
+    force: args.force === true,
+    maxFileBytes: args.maxFileBytes,
+    concurrency: args.concurrency,
+  }))
 )
 
 server.tool(
@@ -1237,10 +1293,24 @@ server.tool(
     const k = Math.min(Math.max(Math.round(args.k || 5), 1), 10)
     // 用带**索引新鲜度**的版本：命中可能来自索引快照，而源文件可能已变
     // （否则过期内容会被当成现状引用 —— 比"没命中"更危险）。与 DSH 面同源。
-    const { hits, freshness } = await mem().searchDetailed(args.query, k)
+    const { hits, freshness, effectiveMode, requestedMode, fallbackReason } = await mem().searchDetailed(args.query, k, {
+      domain: args.domain,
+      scope: args.scope,
+      kind: args.kind,
+      pathPrefix: args.pathPrefix,
+      rootDir: args.rootDir,
+      language: args.language,
+      includeExpired: args.includeExpired === true,
+      mode: args.mode,
+      maxPerFile: args.maxPerFile,
+      mmrLambda: args.mmrLambda,
+    })
     return jtext({
       embed: mem().embed.label,
-      hits: hits.map((h) => ({ root: h.meta.root, file: h.meta.file, chunk: h.meta.chunkIndex, score: +h.score.toFixed(3), text: String(h.meta.text).slice(0, 400), truncated: h.meta.truncated === true || String(h.meta.text).length > 400, textLength: h.meta.textLength ?? String(h.meta.text).length, contentHash: h.meta.contentHash, indexVersion: h.meta.indexVersion, ...(h.meta.indexedAt ? { indexedAt: h.meta.indexedAt, embed: h.meta.embed ?? null } : {}) })),
+      mode: effectiveMode,
+      requestedMode,
+      fallbackReason: fallbackReason ?? null,
+      hits: hits.map(memoryHitView),
       freshness,
       freshnessNote: freshness.note,
     })
@@ -1253,7 +1323,18 @@ server.tool(
   mcpShape('memory_save'),
   async (args) => {
     try {
-      return jtext(await mem().rememberAsync(args.key, args.value, args.scope, { kind: args.kind, reason: args.reason, ttlDays: args.ttlDays, source: producerNow() }))
+      const row = await mem().rememberAsync(args.key, args.value, args.scope, {
+        kind: args.kind,
+        reason: args.reason,
+        ttlDays: args.ttlDays,
+        importance: args.importance,
+        confidence: args.confidence,
+        tags: args.tags,
+        pinned: args.pinned === true,
+        supersedes: args.supersedes,
+        source: producerNow(),
+      })
+      return jtext({ saved: true, ...row })
     } catch (e) {
       if (e.code) return jtext({ ok: false, state: e.unknown ? 'unknown' : 'failed', errorCode: e.code, error: e.message, retryable: e.retryable === true, retryAfterMs: e.retryAfterMs, writesApplied: e.writesApplied, unknown: e.unknown === true, incomplete: e.incomplete === true })
       return failure('memory_save rejected: ' + e.message, 'memory_save_rejected')
@@ -1266,7 +1347,10 @@ server.tool(
   mcpDescription('memory_recall'),
   mcpShape('memory_recall'),
   async (args) => {
-    const v = await mem().recallAsync(args.key, args.scope)
+    const v = await mem().recallAsync(args.key, args.scope, {
+      includeHistory: args.includeHistory === true,
+      touch: args.touch !== false,
+    })
     // Flat shape: value is the stored string, not a nested row object.
     return jtext(v == null ? { found: false } : { found: true, ...v })
   }
@@ -1285,13 +1369,76 @@ server.tool(
   mcpShape('memory_forget'),
   async (args) => {
     try {
-      const result = await mem().forgetAsync(args.key, args.scope || 'global')
-      return jtext({ forgotten: result.deleted > 0, deleted: result.deleted, key: args.key })
+      const result = await mem().forgetAsync(args.key, args.scope || 'global', { hard: args.hard === true })
+      return jtext({ forgotten: result.deleted > 0, deleted: result.deleted, archivedIds: result.archivedIds || [], hard: args.hard === true, key: args.key })
     } catch (error) {
       if (error.code) return jtext({ ok: false, state: error.unknown ? 'unknown' : 'failed', errorCode: error.code, error: error.message, retryable: error.retryable === true, retryAfterMs: error.retryAfterMs, writesApplied: error.writesApplied, unknown: error.unknown === true, incomplete: error.incomplete === true })
       return failure('memory_forget rejected: ' + error.message, 'memory_forget_rejected')
     }
   }
+)
+
+server.tool(
+  'memory_list',
+  mcpDescription('memory_list'),
+  mcpShape('memory_list'),
+  async (args) => {
+    const status = args.status === 'all' ? null : (args.status || 'active')
+    const memories = await mem().listMemoriesAsync({
+      scope: args.scope,
+      kind: args.kind,
+      tag: args.tag,
+      status,
+      includeExpired: args.includeExpired === true,
+      limit: args.limit,
+      offset: args.offset,
+      now: Date.now(),
+    })
+    return jtext({
+      count: memories.length,
+      memories: memories.map((row) => ({
+        id: row.id,
+        scope: row.scope,
+        key: row.key,
+        value: row.value,
+        kind: row.kind,
+        reason: row.reason,
+        tags: row.tags,
+        importance: row.importance,
+        confidence: row.confidence,
+        pinned: row.pinned,
+        status: row.status,
+        expiresAt: row.expiresAt,
+        expired: row.expired,
+        updatedAt: row.updatedAt,
+        accessCount: row.accessCount,
+      })),
+    })
+  }
+)
+
+server.tool(
+  'memory_context',
+  mcpDescription('memory_context'),
+  mcpShape('memory_context'),
+  async (args) => jtext(await mem().assembleContextAsync({
+    scope: args.scope || 'global',
+    query: args.query || '',
+    tokenBudget: args.tokenBudget ?? 1200,
+    includeGlobal: args.includeGlobal !== false,
+  }))
+)
+
+server.tool(
+  'memory_consolidate',
+  mcpDescription('memory_consolidate'),
+  mcpShape('memory_consolidate'),
+  async (args) => jtext(await mem().consolidateAsync({
+    scope: args.scope,
+    dryRun: args.dryRun !== false,
+    pruneExpiredDays: args.pruneExpiredDays,
+    duplicateThreshold: args.duplicateThreshold,
+  }))
 )
 
 // ---------------------------------------------------------------- build status

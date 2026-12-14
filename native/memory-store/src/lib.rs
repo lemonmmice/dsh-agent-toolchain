@@ -1,8 +1,9 @@
+pub mod compact;
 pub mod store;
 
 #[cfg(feature = "addon")]
 mod addon {
-    use crate::store;
+    use crate::{compact, store};
     use napi_derive::napi;
 
     #[napi(object)]
@@ -38,6 +39,23 @@ mod addon {
         pub bytes: f64,
         pub bak: Option<String>,
         pub tmp: String,
+    }
+
+    #[napi(object)]
+    pub struct CompactHit {
+        pub id: String,
+        pub score: f64,
+    }
+
+    #[napi(object)]
+    pub struct CompactStats {
+        pub count: u32,
+        pub dim: u32,
+        pub quantized: bool,
+        pub tombstones: u32,
+        pub memory_bytes: f64,
+        pub disk_bytes: f64,
+        pub load_ms: f64,
     }
 
     fn error(e: std::io::Error) -> napi::Error {
@@ -145,6 +163,141 @@ mod addon {
                 tmp: r.tmp.to_string_lossy().into_owned(),
             }))
         }
+        #[napi]
+        pub fn discard(&mut self) {
+            self.inner.discard();
+        }
+    }
+
+    /// Node-API facade over [`compact::CompactStore`].
+    #[napi]
+    pub struct CompactVectorIndex {
+        inner: compact::CompactStore,
+    }
+
+    #[napi]
+    impl CompactVectorIndex {
+        #[napi(constructor)]
+        pub fn new(file: String, quantized: Option<bool>) -> Self {
+            Self {
+                inner: compact::CompactStore::new(file.into(), quantized.unwrap_or(false)),
+            }
+        }
+
+        #[napi]
+        pub fn load(&mut self) -> napi::Result<bool> {
+            self.inner.load().map_err(error)
+        }
+
+        #[napi]
+        pub fn upsert_batch(
+            &mut self,
+            ids: Vec<String>,
+            flat_vectors: napi::bindgen_prelude::Float32Array,
+            dim: u32,
+        ) -> napi::Result<u32> {
+            self.inner
+                .upsert_batch(ids, &flat_vectors.to_vec(), dim as usize)
+                .map(|n| n as u32)
+                .map_err(error)
+        }
+
+        #[napi]
+        pub fn remove_ids(&mut self, ids: Vec<String>) -> napi::Result<u32> {
+            self.inner.remove_ids(&ids).map(|n| n as u32).map_err(error)
+        }
+
+        #[napi]
+        pub fn remove_prefix(&mut self, prefix: String) -> napi::Result<u32> {
+            self.inner
+                .remove_prefix(&prefix)
+                .map(|n| n as u32)
+                .map_err(error)
+        }
+
+        #[napi]
+        pub fn replace_prefix(
+            &mut self,
+            prefix: String,
+            ids: Vec<String>,
+            flat_vectors: napi::bindgen_prelude::Float32Array,
+            dim: u32,
+        ) -> napi::Result<u32> {
+            self.inner
+                .replace_prefix(&prefix, ids, &flat_vectors.to_vec(), dim as usize)
+                .map(|n| n as u32)
+                .map_err(error)
+        }
+
+        #[napi]
+        pub fn count_prefix(&self, prefix: String) -> u32 {
+            self.inner.count_prefix(&prefix) as u32
+        }
+
+        #[napi]
+        pub fn ids(&self) -> Vec<String> {
+            self.inner.ids()
+        }
+
+        #[napi]
+        pub fn count(&self) -> u32 {
+            self.inner.count() as u32
+        }
+
+        #[napi]
+        pub fn clear(&mut self) {
+            self.inner.clear();
+        }
+
+        #[napi]
+        pub fn search(
+            &self,
+            query: napi::bindgen_prelude::Float32Array,
+            k: u32,
+            allowed_ids: Option<Vec<String>>,
+            mmr_lambda: Option<f64>,
+        ) -> napi::Result<Vec<CompactHit>> {
+            let hits = self
+                .inner
+                .search(
+                    &query.to_vec(),
+                    k as usize,
+                    allowed_ids.as_deref(),
+                    mmr_lambda,
+                )
+                .map_err(error)?;
+            Ok(hits
+                .into_iter()
+                .map(|hit| CompactHit {
+                    id: hit.id,
+                    score: hit.score,
+                })
+                .collect())
+        }
+
+        #[napi]
+        pub fn stats(&self) -> CompactStats {
+            let stats = self.inner.stats();
+            CompactStats {
+                count: stats.count as u32,
+                dim: stats.dim as u32,
+                quantized: stats.quantized,
+                tombstones: stats.tombstones as u32,
+                memory_bytes: stats.memory_bytes as f64,
+                disk_bytes: stats.disk_bytes as f64,
+                load_ms: stats.load_ms,
+            }
+        }
+
+        #[napi]
+        pub fn flush(&mut self) -> napi::Result<Option<Written>> {
+            Ok(self.inner.flush().map_err(error)?.map(|written| Written {
+                bytes: written.bytes as f64,
+                bak: written.bak.map(|path| path.to_string_lossy().into_owned()),
+                tmp: written.tmp.to_string_lossy().into_owned(),
+            }))
+        }
+
         #[napi]
         pub fn discard(&mut self) {
             self.inner.discard();

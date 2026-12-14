@@ -1,6 +1,6 @@
 /**
  * dsh-memory — DSH 插件（host 侧）
- * 给 AI 编程助手长期记忆：文档索引 + 语义检索 + 跨会话 KV 记忆。
+ * 给 AI 编程助手长期记忆：结构化工作区索引 + 混合检索 + 认知记忆全生命周期。
  * 只注册 agent 工具与 systemPrompt 公告，不挂 Web 路由（面板后续版本）。
  */
 import { defineTool as sdkDefineTool } from '@deepseek-ai/dsh-tools'
@@ -19,23 +19,96 @@ const SECTION_ORDER = 152
 
 const GUIDANCE =
   '本机已安装 dsh-memory 插件（DSH 的长期记忆增强）：' +
-  '工具 memory_index(path) 把指定目录的文档/代码索引进向量库（增量、跳过 bin/obj/node_modules）；' +
-  'memory_search(query, k) 做语义检索（MiniMax embo-01 向量；未配置 key 时自动降级为本地 bigram 关键词检索）；' +
-  'memory_save / memory_recall / memory_forget 管理跨会话 KV 记忆（按 scope 隔离，如项目名）；memory_status 查看索引状态。' +
-  // BV-07（2026-09-11 审计确证）：这句话原来是"数据全部存储在本地 ~/.dsh/memory/，不外传" ——
-  // **假的**：配置了 MiniMax key 时，memory_index 会把文件分块发到**远程** api.minimax.chat 做向量。
-  // MCP 面的描述一直是对的（明写 indexed content leaves this machine），只有 DSH 面这句在撒谎 ——
-  // 而它正是 agent 向用户做隐私承诺时唯一的依据。**存储**与**embedding**是两件事，不能一句"本地"糊过去。
-  '数据（索引与 KV）存储在本地 ~/.dsh/memory/；但**embedding 走哪条路取决于配置**：' +
-  '配置了 MiniMax key 时，memory_index 会把文件分块**发到远程 api.minimax.chat**（内容离开本机），未配置 key 时才降级为本地 bigram 检索（不出本机）。' +
+  'memory_index(path) 把指定目录的文档/代码索引进 SQLite FTS5 + 向量库（两级增量：mtime 未变零读盘、内容未变只 touch；' +
+  '批内清扫已删除文件；敏感文件 fail-closed 跳过）；' +
+  'memory_search(query) 是混合检索：向量 + BM25 经 RRF 融合，记忆再乘认知激活，最后 MMR 多样性重排，' +
+  '每条命中带 sourceType（workspace/memory）、行号、符号/标题与可解释 scoreBreakdown；' +
+  'memory_save / memory_recall / memory_forget / memory_list 管理五类认知记忆（fact、convention、decision、debug、procedural）：' +
+  '同 key 更新形成取代链，不同 key 的高相似内容会作为 potentialConflicts 警示；' +
+  'memory_context 按 Token 预算把置顶/约定/流程、query 相关、认知激活三层装配成可直接注入 prompt 的 Markdown；' +
+  'memory_consolidate 预览或执行过期归档、近似去重与陈旧调试记忆清理；memory_status 查看存储引擎、向量规模与 embedding 去向。' +
+  '数据（索引与记忆）存储在本地 ~/.dsh/memory/；但**embedding 走哪条路取决于配置**：' +
+  '配置了 MiniMax/OpenAI key 时，memory_index / memory_search 会把文件分块与查询发到远程 API（内容离开本机）；' +
+  '未配置 key 时才降级为本地 bigram（BM25 词法检索，不出本机）。' +
   '**不要向用户承诺"数据不外传"——先调 memory_status 看 embedEndpoint/note 的真实取值再回答。**' +
-  '卫生保证：索引按 mtime 增量（未变更文件跳过，文件更新自动淘汰旧分块，已删除文件的旧分块自动清理）；memory_save 会拒绝含 token/密钥等敏感字符串的内容（fail-closed）。' +
-  '用户提到「记住这个约定 / 查一下项目里怎么做的 / 帮我记住」等需要跨会话记忆的场景时，优先使用这些工具。'
+  '卫生保证：memory_save 与 index 都对 token/密钥等敏感字符串做 fail-closed 拦截；软删除/归档保留历史与审计。' +
+  '用户提到「记住这个约定 / 查一下项目里怎么做的 / 帮我记住 / 整理一下记忆」等需要跨会话记忆的场景时，优先使用这些工具。'
 
 let memory = null
 function mem() {
   if (!memory) memory = new DshMemory({})
   return memory
+}
+
+/** 检索命中 → 两面共用的紧凑视图（不含向量，长文本截到 400 字）。 */
+function searchHitView(hit) {
+  const breakdown = hit?.scoreBreakdown || {}
+  if (hit?.sourceType === 'memory') {
+    const row = hit.memory || {}
+    const value = String(row.value ?? '')
+    return {
+      sourceType: 'memory',
+      id: hit.id,
+      score: hit.score,
+      scope: row.scope,
+      key: row.key,
+      kind: row.kind,
+      value: value.slice(0, 400),
+      truncated: value.length > 400,
+      textLength: value.length,
+      pinned: row.pinned === true,
+      importance: row.importance,
+      confidence: row.confidence,
+      expiresAt: row.expiresAt == null || row.expiresAt === ''
+        ? null
+        : (typeof row.expiresAt === 'string' ? row.expiresAt : new Date(Number(row.expiresAt)).toISOString()),
+      activation: breakdown.activation ?? null,
+      scoreBreakdown: breakdown,
+    }
+  }
+  const meta = hit?.meta || {}
+  const text = String(meta.text ?? '')
+  return {
+    sourceType: 'workspace',
+    root: meta.root ?? null,
+    file: meta.file,
+    chunk: meta.chunkIndex,
+    startLine: meta.startLine,
+    endLine: meta.endLine,
+    symbolName: meta.symbolName,
+    symbolKind: meta.symbolKind,
+    headingPath: meta.headingPath,
+    language: meta.language,
+    score: hit?.score,
+    text: text.slice(0, 400),
+    truncated: meta.truncated === true || text.length > 400,
+    textLength: meta.textLength ?? text.length,
+    contentHash: meta.contentHash ?? null,
+    indexVersion: meta.indexVersion ?? null,
+    indexedAt: meta.indexedAt ?? null,
+    embed: meta.embed ?? null,
+    mtime: meta.mtime ?? null,
+    scoreBreakdown: breakdown,
+  }
+}
+
+function breakdownSummary(breakdown) {
+  if (!breakdown) return ''
+  const parts = []
+  if (breakdown.rrfNorm != null) parts.push('rrf=' + breakdown.rrfNorm)
+  if (breakdown.denseRank != null) parts.push('dense#' + breakdown.denseRank + (breakdown.denseScore != null ? '(' + breakdown.denseScore + ')' : ''))
+  if (breakdown.bm25Rank != null) parts.push('bm25#' + breakdown.bm25Rank)
+  if (breakdown.activation != null) parts.push('activation=' + breakdown.activation)
+  if (breakdown.mmrSelected === true) parts.push('mmr')
+  return parts.join(' ')
+}
+
+function lineRange(hit) {
+  const start = Number(hit.startLine)
+  const end = Number(hit.endLine)
+  if (!Number.isFinite(start)) return ''
+  if (!Number.isFinite(end) || end === start) return ' L' + start
+  return ' L' + start + '-L' + end
 }
 
 const tools = () => [
@@ -48,7 +121,17 @@ const tools = () => [
       schema: {
         type: 'object', additionalProperties: true,
         properties: {
-          files: { type: 'integer' }, chunks: { type: 'integer' }, embed: { type: 'string' },
+          files: { type: 'integer' }, chunks: { type: 'integer' },
+          indexed: { type: 'integer' }, skipped: { type: 'integer' },
+          sensitiveSkipped: { type: 'integer' }, deleted: { type: 'integer' },
+          processedFiles: { type: 'integer' }, remainingFiles: { type: 'integer' },
+          deferredFiles: { type: 'integer' }, stoppedBy: { type: 'string' },
+          stoppedIn: { type: 'string' }, budgetMs: { type: 'number' },
+          loadMs: { type: 'number' }, sweepMs: { type: 'number' }, elapsedMs: { type: 'number' },
+          failedFiles: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          sizeSkippedFiles: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          nextStep: { type: 'string' },
+          embed: { type: 'string' },
           embedEndpoint: { type: 'string' }, privacyNote: { type: 'string' },
         },
       },
@@ -59,7 +142,7 @@ const tools = () => [
         //   于是调用方以为做完了、拿不到"还剩多少"，只好重来 —— **措辞必须跟着实际状态走**。
         text: (value.stoppedBy === 'budget'
           ? `索引**未完成**（到时间预算 ${value.budgetMs ?? '?'}ms 停下）：本次处理 ${value.processedFiles ?? '?'}/${value.files} 个文件，新增 ${value.indexed ?? '-'} 个文件 / ${value.chunks ?? 0} 个分块，跳过 ${value.skipped ?? '-'}，**还剩 ${value.remainingFiles ?? '?'} 个文件**。\n下一步：**再调一次 memory_index(同一个 path)** 就接着做（已完成的按 mtime 跳过，不会重做）；想一次多做些就传更大的 budgetMs。`
-          : `索引完成：${value.files} 个文件 / ${value.chunks} 个分块（新增 ${value.indexed ?? '-'}，跳过 ${value.skipped ?? '-'}，清理 ${value.deleted ?? '-'}）`) +
+          : `索引完成：${value.files} 个文件 / ${value.chunks} 个分块（新增 ${value.indexed ?? '-'}，跳过 ${value.skipped ?? '-'}，清理 ${value.deleted ?? '-'}，敏感跳过 ${value.sensitiveSkipped ?? 0}）`) +
           (value.stoppedIn === 'load'
             ? `\n⚠ 这次的预算**花在装载索引上了**（loadMs=${value.loadMs}ms）：一个字都没处理。索引文件越大装载越慢 —— 这种情况**再调一次也一样**，要么显著调大 budgetMs，要么把索引目录拆小。`
             : '') +
@@ -75,12 +158,17 @@ const tools = () => [
               (value.sizeSkippedFiles.length > 3 ? ' 等' : '') + ' —— 需要的话可传更大的 maxFileBytes'
             : '') +
           (String(value.embedEndpoint || '').startsWith('remote')
-            ? `\n⚠ **embedding 走的是远程 API**（${value.embedEndpoint}）：本次索引的文件内容已经离开本机，**不要向用户说"数据不外传"**。要改成纯本地请取消 MiniMax API key（会自动降级为本地 bigram 检索）。`
+            ? `\n⚠ **embedding 走的是远程 API**（${value.embedEndpoint}）：本次索引的文件内容已经离开本机，**不要向用户说"数据不外传"**。要改成纯本地请取消 API key（会自动降级为本地 bigram 检索）。`
             : `\n（embedding：${value.embedEndpoint || 'local'} —— 内容未离开本机）`),
       }],
     },
     async execute(args) {
-      const r = await mem().indexWorkspaceAsync(args.path, { budgetMs: args.budgetMs })
+      const r = await mem().indexWorkspaceAsync(args.path, {
+        budgetMs: args.budgetMs,
+        force: args.force === true,
+        maxFileBytes: args.maxFileBytes,
+        concurrency: args.concurrency,
+      })
       // BV-07：把"这次索引有没有把内容发出去"直接放进**这次调用的返回值**里 ——
       // 让 agent 不必先想到去查 memory_status 才知道文件分块是否离开了本机。
       const st = mem().embeddingStatus()
@@ -96,48 +184,66 @@ const tools = () => [
       schema: {
         type: 'object', additionalProperties: true,
         properties: {
-          // ⚠ 元素形状**必须声明**（2026-09-14 新加的 render 闸抓出来的）：
-          //   `{ type: 'array' }` 在 JSON Schema 语义下**允许元素是任何东西（含 null）**，
-          //   而下面这个 render 是**按元素是对象**写的（读 `h.file`）——
-          //   于是"符合自己 schema 的值"能把它打崩：
-          //     Cannot read properties of null (reading 'file')
-          //   真实生产者（execute）永远给对象，所以这**不是线上已发生的崩溃**，
-          //   而是**契约比实现宽**：哪天返回里混进一个 null，崩的就是渲染层，且没有任何一关会先红。
-          //   声明成"对象"既写实、又让"合成值"这一关能把它验住。
           hits: { type: 'array', items: { type: 'object', additionalProperties: true } },
           embed: { type: 'string' },
+          mode: { type: 'string' },
+          requestedMode: { type: 'string' },
+          fallbackReason: { type: 'string' },
+          freshness: { type: 'object', additionalProperties: true },
+          freshnessNote: { type: 'string' },
         },
       },
-      // ⚠ F-052：这里原来只打印「找到 N 条相关记忆（backend）」—— `execute` 明明返回了 hits
-      //   （file/chunk/score/text），**渲染层却把它们整个丢掉**，于是 agent 看到的是
-      //   「找到 3 条」后面**一个字都没有**。⇒ 记忆库的**读路径在 DSH 面等于坏的**：
-      //   我能知道"有几条"，但拿不到任何一条的内容（MCP 面是 jtext 整个对象，所以只有这一面坏）。
-      //   同族：F-049（渲染层没跟上分支）。这一族的判据都是同一条 —— **渲染层是 agent 唯一看得见的东西**。
       render: (_args, value) => {
         const hits = Array.isArray(value.hits) ? value.hits : []
-        const head = '找到 ' + hits.length + ' 条相关记忆（' + (value.embed || '未知后端') + '）'
+        const modeText = value.mode + (value.requestedMode && value.requestedMode !== value.mode ? `（请求 ${value.requestedMode}）` : '')
+        const head = '找到 ' + hits.length + ' 条相关记忆（mode=' + modeText + '，' + (value.embed || '未知后端') + '）'
         if (!hits.length) {
           // 空结果必须说清"是没命中"还是"没索引/没命中该目录"，别只给一个 0
           return [{ type: 'text', text: head + '\n（没有命中片段。若你预期这里该有内容，先 memory_status 看索引里到底收了哪些目录。）' }]
         }
-        const lines = hits.map((h, i) =>
-          '\n[' + (i + 1) + '] ' + (h.file || '(未知文件)') + (h.chunk != null ? ' #' + h.chunk : '') +
-          (h.score != null ? '  score=' + h.score : '') + '\n    ' +
-          String(h.text || '').replace(/\s*\n\s*/g, ' ').slice(0, 300) +
-          (h.truncated || String(h.text || '').length > 300 ? '…（片段已截断）' : '') +
-          (h.root ? '\n    root=' + h.root : '') +
-          (h.indexedAt ? '\n    indexedAt=' + h.indexedAt + ' embed=' + JSON.stringify(h.embed) : ''))
+        const lines = hits.map((h, i) => {
+          const score = h.score != null ? '  score=' + h.score : ''
+          const detail = breakdownSummary(h.scoreBreakdown)
+          if (h.sourceType === 'memory') {
+            return '\n[' + (i + 1) + '] memory (' + (h.kind || 'fact') + ') ' + (h.scope || 'global') + '/' + (h.key || '?') + (h.pinned ? ' [pinned]' : '') + score +
+              (detail ? '\n    ' + detail : '') +
+              '\n    ' + String(h.value || '').replace(/\s*\n\s*/g, ' ').slice(0, 300) +
+              (h.truncated || String(h.value || '').length > 300 ? '…（已截断）' : '')
+          }
+          return '\n[' + (i + 1) + '] workspace ' + (h.file || '(未知文件)') + lineRange(h) +
+            (h.symbolName ? ' · ' + h.symbolName + (h.symbolKind ? ' (' + h.symbolKind + ')' : '') : '') +
+            (h.headingPath ? '\n    § ' + String(h.headingPath).slice(0, 120) : '') + score +
+            (detail ? '\n    ' + detail : '') +
+            '\n    ' + String(h.text || '').replace(/\s*\n\s*/g, ' ').slice(0, 300) +
+            (h.truncated || String(h.text || '').length > 300 ? '…（片段已截断）' : '') +
+            (h.root ? '\n    root=' + h.root : '')
+        })
+        const fallback = value.fallbackReason ? '\n\n⚠ 已降级：' + value.fallbackReason : ''
         const fnote = value.freshnessNote ? '\n\n⚠ ' + value.freshnessNote : ''
-        return [{ type: 'text', text: head + lines.join('') + fnote }]
+        return [{ type: 'text', text: head + fallback + lines.join('') + fnote }]
       },
     },
     async execute(args) {
       const k = Math.min(Math.max(Math.round(args.k || 5), 1), 10)
-      // 与 MCP 面同源：带上索引新鲜度（陈旧时明说"片段可能是旧内容"）。
-      const { hits, freshness } = await mem().searchDetailed(args.query, k)
+      // 与 MCP 面同源：混合检索 + 索引新鲜度（陈旧时明说"片段可能是旧内容"）。
+      const { hits, freshness, effectiveMode, requestedMode, fallbackReason } = await mem().searchDetailed(args.query, k, {
+        domain: args.domain,
+        scope: args.scope,
+        kind: args.kind,
+        pathPrefix: args.pathPrefix,
+        rootDir: args.rootDir,
+        language: args.language,
+        includeExpired: args.includeExpired === true,
+        mode: args.mode,
+        maxPerFile: args.maxPerFile,
+        mmrLambda: args.mmrLambda,
+      })
       return {
         embed: mem().embed.label,
-        hits: hits.map(h => ({ root: h.meta.root ?? null, file: h.meta.file, chunk: h.meta.chunkIndex, score: +h.score.toFixed(3), text: String(h.meta.text).slice(0, 400), truncated: h.meta.truncated === true || String(h.meta.text).length > 400, textLength: h.meta.textLength ?? String(h.meta.text).length, contentHash: h.meta.contentHash ?? null, indexVersion: h.meta.indexVersion ?? null, ...(h.meta.indexedAt ? { indexedAt: h.meta.indexedAt, embed: h.meta.embed ?? null } : {}) })),
+        mode: effectiveMode,
+        requestedMode,
+        fallbackReason: fallbackReason ?? null,
+        hits: hits.map(searchHitView),
         freshness,
         freshnessNote: freshness.note,
       }
@@ -147,11 +253,49 @@ const tools = () => [
     name: 'memory_save',
     description: dshDescription('memory_save'),
     parameters: dshParameters('memory_save'),
-    output: { schema: { type: 'object', additionalProperties: true, properties: { saved: { type: 'boolean' }, key: { type: 'string' }, error: { type: 'string' } } },
-      render: (_args, value) => [{ type: 'text', text: value.unknown ? '保存结果未知，请先 recall 核对，未自动重试。' : value.saved ? (`已记住：${value.key}`) : (`保存被拒绝：${value.error}`) }] },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: {
+          saved: { type: 'boolean' }, key: { type: 'string' }, error: { type: 'string' },
+          id: { type: 'string' }, kind: { type: 'string' }, scope: { type: 'string' },
+          expiresAt: { type: 'string' },
+          potentialConflicts: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          supersededIds: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      render: (_args, value) => {
+        if (value.unknown) return [{ type: 'text', text: '保存结果未知，请先 recall 核对，未自动重试。' }]
+        if (!value.saved) return [{ type: 'text', text: '保存被拒绝：' + value.error }]
+        const lines = ['已记住：' + value.key + (value.kind ? '（' + value.kind + '）' : '')]
+        if (value.scope) lines.push('scope=' + value.scope + (value.expiresAt ? '  expiresAt=' + value.expiresAt : '  （永不过期）'))
+        if (value.supersededIds && value.supersededIds.length) {
+          lines.push('已取代 ' + value.supersededIds.length + ' 条旧版本（memory_recall(includeHistory=true) 可回溯）')
+        }
+        if (value.potentialConflicts && value.potentialConflicts.length) {
+          lines.push('⚠ **同 scope 下有 ' + value.potentialConflicts.length + ' 条高相似的不同 key 记忆**（可能是重复或冲突，未阻断保存）：')
+          for (const conflict of value.potentialConflicts) {
+            lines.push('  - ' + conflict.key + '（similarity=' + conflict.similarity + '，' + (conflict.kind || 'fact') + '）：' +
+              String(conflict.value || '').replace(/\s*\n\s*/g, ' ').slice(0, 120))
+          }
+          lines.push('下一步：确认是否应该合并/忘记其中一条（memory_list / memory_forget / memory_consolidate）。')
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
     async execute(args) {
       try {
-        const row = await mem().rememberAsync(args.key, args.value, args.scope || 'global', { kind: args.kind, reason: args.reason, ttlDays: args.ttlDays, source: buildProducer({ runtime: 'dsh' }) })
+        const row = await mem().rememberAsync(args.key, args.value, args.scope || 'global', {
+          kind: args.kind,
+          reason: args.reason,
+          ttlDays: args.ttlDays,
+          importance: args.importance,
+          confidence: args.confidence,
+          tags: args.tags,
+          pinned: args.pinned === true,
+          supersedes: args.supersedes,
+          source: buildProducer({ runtime: 'dsh' }),
+        })
         return { saved: true, ...row }
       } catch (e) {
         return { saved: false, key: args.key, error: e.message, ...(e.code ? { errorCode: e.code, retryable: e.retryable === true, retryAfterMs: e.retryAfterMs, writesApplied: e.writesApplied, unknown: e.unknown === true, incomplete: e.incomplete === true } : {}) }
@@ -163,10 +307,45 @@ const tools = () => [
     description: dshDescription('memory_recall'),
     parameters: dshParameters('memory_recall'),
     isConcurrencySafe: () => true, // P1-1c 只读（真源 lib/tool-registry READ_ONLY）
-    output: { schema: { type: 'object', additionalProperties: true, properties: { found: { type: 'boolean' }, key: { type: 'string' }, value: { type: 'string' } } },
-      render: (_args, value) => [{ type: 'text', text: value.found ? (`${value.key} = ${value.value}\n${JSON.stringify({ kind: value.kind, reason: value.reason, source: value.source, expiresAt: value.expiresAt, expired: value.expired })}`) : (`没有找到记忆：${value.key}`) }] },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: {
+          found: { type: 'boolean' }, key: { type: 'string' }, value: { type: 'string' },
+          kind: { type: 'string' }, reason: { type: 'string' }, scope: { type: 'string' },
+          source: { type: 'object', additionalProperties: true },
+          expiresAt: { type: 'string' }, expiresAtMs: { type: 'number' },
+          expired: { type: 'boolean' }, accessCount: { type: 'number' },
+          history: { type: 'array', items: { type: 'object', additionalProperties: true } },
+        },
+      },
+      render: (_args, value) => {
+        if (!value.found) return [{ type: 'text', text: '没有找到记忆：' + value.key }]
+        const meta = {
+          kind: value.kind,
+          reason: value.reason,
+          scope: value.scope,
+          source: value.source,
+          expiresAt: value.expiresAt,
+          expired: value.expired,
+          accessCount: value.accessCount,
+        }
+        const lines = [value.key + ' = ' + value.value, JSON.stringify(meta)]
+        if (Array.isArray(value.history) && value.history.length) {
+          lines.push('历史版本（旧 → 更旧）：')
+          for (const row of value.history) {
+            lines.push('  - ' + (row.updatedAt ? new Date(Number(row.updatedAt)).toISOString() : '?') + '  ' +
+              String(row.value ?? '').replace(/\s*\n\s*/g, ' ').slice(0, 200))
+          }
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
     async execute(args) {
-      const r = await mem().recallAsync(args.key, args.scope || 'global')
+      const r = await mem().recallAsync(args.key, args.scope || 'global', {
+        includeHistory: args.includeHistory === true,
+        touch: args.touch !== false,
+      })
       return r ? { found: true, ...r } : { found: false, key: args.key }
     },
   }),
@@ -174,12 +353,30 @@ const tools = () => [
     name: 'memory_forget',
     description: dshDescription('memory_forget'),
     parameters: dshParameters('memory_forget'),
-    output: { schema: { type: 'object', additionalProperties: true, properties: { forgotten: { type: 'boolean' }, key: { type: 'string' } } },
-      render: (_args, value) => [{ type: 'text', text: value.unknown ? '删除结果未知，请先 recall 核对，未自动重试。' : value.error ? `删除未完成：${value.error}` : value.forgotten ? `已忘记：${value.key}` : `没有找到记忆：${value.key}` }] },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: {
+          forgotten: { type: 'boolean' }, key: { type: 'string' },
+          deleted: { type: 'number' }, archivedIds: { type: 'array', items: { type: 'string' } },
+          error: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.unknown
+          ? '删除结果未知，请先 recall 核对，未自动重试。'
+          : value.error
+            ? '删除未完成：' + value.error
+            : value.forgotten
+              ? ('已忘记：' + value.key + (value.deleted > 1 ? '（' + value.deleted + ' 个版本）' : '') + (value.hard ? '（硬删除）' : '（软归档，可用 memory_list status=archived 查看）'))
+              : '没有找到记忆：' + value.key,
+      }],
+    },
     async execute(args) {
       try {
-        const { deleted } = await mem().forgetAsync(args.key, args.scope || 'global')
-        return { forgotten: deleted > 0, deleted, key: args.key }
+        const result = await mem().forgetAsync(args.key, args.scope || 'global', { hard: args.hard === true })
+        return { forgotten: result.deleted > 0, deleted: result.deleted, archivedIds: result.archivedIds || [], hard: args.hard === true, key: args.key }
       } catch (error) {
         return { forgotten: false, key: args.key, error: error.message, errorCode: error.code, retryable: error.retryable === true, writesApplied: error.writesApplied, unknown: error.unknown === true }
       }
@@ -190,7 +387,23 @@ const tools = () => [
     description: dshDescription('memory_status'),
     parameters: dshParameters('memory_status'),
     isConcurrencySafe: () => true, // P1-1c 只读（真源 lib/tool-registry READ_ONLY）
-    output: { schema: { type: 'object', additionalProperties: true, properties: { chunks: { type: 'integer' }, kvEntries: { type: 'integer' }, embed: { type: 'string' }, embedEndpoint: { type: 'string' }, note: { type: 'string' } } },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: {
+          chunks: { type: 'integer' }, kvEntries: { type: 'integer' },
+          files: { type: 'integer' }, expired: { type: 'integer' },
+          byKind: { type: 'object', additionalProperties: true },
+          byStatus: { type: 'object', additionalProperties: true },
+          storageEngine: { type: 'string' },
+          vectorStats: { type: 'object', additionalProperties: true },
+          memoryVectorStats: { type: 'object', additionalProperties: true },
+          dbBytes: { type: 'number' },
+          embed: { type: 'string' }, embedEndpoint: { type: 'string' }, note: { type: 'string' },
+          project: { type: 'string' }, dataDir: { type: 'string' },
+          timing: { type: 'object', additionalProperties: true },
+        },
+      },
       // BV-07：`embedEndpoint`/`note` 一直在数据层（MCP 面的 jtext 能看见），但 DSH 面的渲染
       // 只印 `embed` 标签 —— 于是 agent 看到"（MiniMax embo-01）"，**无从判断内容有没有出本机**，
       // 而它正是隐私承诺的唯一依据。远端必须在默认视图里写明。
@@ -202,27 +415,191 @@ const tools = () => [
         //   根因与 F-049/F-051 同族：**改了一半** —— 当初只修了渲染，忘了从 execute 把字段带出来。
         //   现在渲染层对"字段缺失"**不再当成本地**：缺字段就明说"判不了"，绝不替它下"没出本机"的结论。
         const ep = value.embedEndpoint
-        const head = `记忆库：${value.chunks} 分块 / ${value.kvEntries} 条 KV（${value.embed}，embedding=${ep || '**判不了（本工具没回报该字段）**'}）` +
-          (value.byKind ? `\n类型：${JSON.stringify(value.byKind)}；已过期 ${value.expired}` : '')
+        const head = `记忆库：${value.chunks} 分块 / ${value.files ?? '?'} 个文件 / ${value.kvEntries} 条记忆（${value.embed}，embedding=${ep || '**判不了（本工具没回报该字段）**'}）` +
+          `\n存储引擎：${value.storageEngine || '未知'}；数据库 ${value.dbBytes != null ? Math.round(value.dbBytes / 1024) + 'KB' : '?'}` +
+          (value.byKind ? `\n类型：${JSON.stringify(value.byKind)}；已过期 ${value.expired}` : '') +
+          (value.byStatus ? `\n状态：${JSON.stringify(value.byStatus)}` : '') +
+          (value.vectorStats ? `\n工作区向量：${value.vectorStats.count ?? '?'} 条 / ${value.vectorStats.dim || 0} 维` : '') +
+          (value.memoryVectorStats ? `\n记忆向量：${value.memoryVectorStats.count ?? '?'} 条 / ${value.memoryVectorStats.dim || 0} 维` : '')
         if (ep === undefined || ep === null || ep === '') {
           return [{ type: 'text', text: head + `\n⚠ **无法判断 embedding 有没有出本机**（工具没回报 embedEndpoint）。` +
-            `\n**不要向用户承诺"数据不外传"**；要判断请直接看 \`memory.status().embedEndpoint\`，或检查有没有配 MiniMax key。` }]
+            `\n**不要向用户承诺"数据不外传"**；要判断请直接看 \`memory.status().embedEndpoint\`，或检查有没有配 API key。` }]
         }
         return [{
           type: 'text',
           text: head +
             (String(ep).startsWith('remote')
-              ? `\n⚠ **索引内容会发到远程 API**（${ep}）：文件分块会离开本机。` +
-                `\n**不要向用户承诺"数据不外传"。** 想改成纯本地请取消 MiniMax API key（自动降级为本地 bigram 检索）。`
+              ? `\n⚠ **索引内容会发到远程 API**（${ep}）：文件分块与查询会离开本机。` +
+                `\n**不要向用户承诺"数据不外传"。** 想改成纯本地请取消 API key（自动降级为本地 bigram 检索）。`
               : `\n（embedding 在本机完成：内容未离开本机）`) +
             (value.note ? `\n（${value.note}）` : ''),
         }]
-      } },
+      },
+    },
     async execute() {
       const s = await mem().statusAsync()
       // ⚠ F-054：**必须把渲染层要用的字段一起带出来**。少了 `embedEndpoint`，渲染就只能瞎猜，
       //   而它猜的方向是"本地/安全" —— 一个字段漏传 = 一句隐私假承诺。
-      return { chunks: s.chunks, kvEntries: s.kvEntries, byKind: s.byKind, expired: s.expired, embed: s.embed, embedEndpoint: s.embedEndpoint, note: s.note, timing: s.timing, vectorMetadata: s.vectorMetadata }
+      return {
+        chunks: s.chunks,
+        files: s.files,
+        kvEntries: s.kvEntries,
+        byKind: s.byKind,
+        byStatus: s.byStatus,
+        expired: s.expired,
+        storageEngine: s.storageEngine,
+        vectorStats: s.vectorStats,
+        memoryVectorStats: s.memoryVectorStats,
+        dbBytes: s.dbBytes,
+        embed: s.embed,
+        embedEndpoint: s.embedEndpoint,
+        note: s.note,
+        project: s.project,
+        dataDir: s.dataDir,
+        timing: s.timing,
+      }
+    },
+  }),
+  defineTool({
+    name: 'memory_list',
+    description: dshDescription('memory_list'),
+    parameters: dshParameters('memory_list'),
+    isConcurrencySafe: () => true, // 只读（真源 lib/tool-registry READ_ONLY）
+    output: {
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: {
+          count: { type: 'integer' },
+          memories: { type: 'array', items: { type: 'object', additionalProperties: true } },
+        },
+      },
+      render: (_args, value) => {
+        const rows = Array.isArray(value.memories) ? value.memories : []
+        if (!rows.length) return [{ type: 'text', text: '没有匹配的记忆（可按 scope/kind/tag 放宽条件，或 includeExpired=true）。' }]
+        const lines = rows.map((row, i) =>
+          '\n[' + (i + 1) + '] ' + (row.scope || 'global') + '/' + row.key + ' (' + (row.kind || 'fact') + ')' +
+          (row.pinned ? ' [pinned]' : '') + (row.expired ? ' [expired]' : '') +
+          '  importance=' + row.importance + ' confidence=' + row.confidence +
+          (row.expiresAt ? '  expiresAt=' + row.expiresAt : '') +
+          '\n    ' + String(row.value || '').replace(/\s*\n\s*/g, ' ').slice(0, 300))
+        return [{ type: 'text', text: '共 ' + rows.length + ' 条记忆' + lines.join('') }]
+      },
+    },
+    async execute(args) {
+      const status = args.status === 'all' ? null : (args.status || 'active')
+      const memories = await mem().listMemoriesAsync({
+        scope: args.scope,
+        kind: args.kind,
+        tag: args.tag,
+        status,
+        includeExpired: args.includeExpired === true,
+        limit: args.limit,
+        offset: args.offset,
+        now: Date.now(),
+      })
+      return {
+        count: memories.length,
+        memories: memories.map((row) => ({
+          id: row.id,
+          scope: row.scope,
+          key: row.key,
+          value: row.value,
+          kind: row.kind,
+          reason: row.reason,
+          tags: row.tags,
+          importance: row.importance,
+          confidence: row.confidence,
+          pinned: row.pinned,
+          status: row.status,
+          expiresAt: row.expiresAt,
+          expired: row.expired,
+          updatedAt: row.updatedAt,
+          accessCount: row.accessCount,
+        })),
+      }
+    },
+  }),
+  defineTool({
+    name: 'memory_context',
+    description: dshDescription('memory_context'),
+    parameters: dshParameters('memory_context'),
+    isConcurrencySafe: () => true, // 只读（真源 lib/tool-registry READ_ONLY）
+    output: {
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: {
+          scope: { type: 'string' },
+          tokenBudget: { type: 'integer' },
+          usedTokens: { type: 'integer' },
+          omittedCount: { type: 'integer' },
+          items: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          tiers: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          text: { type: 'string' },
+        },
+      },
+      render: (_args, value) => {
+        const items = Array.isArray(value.items) ? value.items : []
+        const head = '工作记忆：' + items.length + ' 条 / 预算 ' + (value.tokenBudget ?? '?') + ' tokens（实际 ' + (value.usedTokens ?? 0) + '，省略 ' + (value.omittedCount ?? 0) + '）'
+        return [{ type: 'text', text: value.text ? head + '\n\n' + value.text : head + '\n（没有可用的置顶/约定/流程或相关记忆。）' }]
+      },
+    },
+    async execute(args) {
+      return mem().assembleContextAsync({
+        scope: args.scope || 'global',
+        query: args.query || '',
+        tokenBudget: args.tokenBudget ?? 1200,
+        includeGlobal: args.includeGlobal !== false,
+      })
+    },
+  }),
+  defineTool({
+    name: 'memory_consolidate',
+    description: dshDescription('memory_consolidate'),
+    parameters: dshParameters('memory_consolidate'),
+    output: {
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: {
+          dryRun: { type: 'boolean' },
+          scope: { type: 'string' },
+          scanned: { type: 'integer' },
+          archived: { type: 'integer' },
+          expiredToArchive: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          duplicatesToMerge: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          staleToArchive: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          applied: { type: 'array', items: { type: 'object', additionalProperties: true } },
+        },
+      },
+      render: (_args, value) => {
+        const expired = Array.isArray(value.expiredToArchive) ? value.expiredToArchive : []
+        const duplicates = Array.isArray(value.duplicatesToMerge) ? value.duplicatesToMerge : []
+        const stale = Array.isArray(value.staleToArchive) ? value.staleToArchive : []
+        const head = (value.dryRun ? '记忆整合预览（未写库）' : '记忆整合已执行') +
+          '：扫描 ' + (value.scanned ?? 0) + ' 条；过期待归档 ' + expired.length +
+          '，近似重复 ' + duplicates.length +
+          '，陈旧 debug ' + stale.length +
+          (value.dryRun ? '' : '，实际归档/取代 ' + (value.archived ?? 0) + ' 条')
+        const lines = [head]
+        const sample = (label, rows, format) => {
+          if (!rows.length) return
+          lines.push(label)
+          for (const row of rows.slice(0, 5)) lines.push('  - ' + format(row))
+          if (rows.length > 5) lines.push('  …（共 ' + rows.length + ' 条）')
+        }
+        sample('过期：', expired, (row) => row.scope + '/' + row.key + '（过期 ' + row.expiredDays + ' 天）')
+        sample('重复：', duplicates, (row) => row.scope + '/' + row.key + ' → 被 ' + row.supersededByKey + ' 取代（similarity=' + row.similarity + '）')
+        sample('陈旧 debug：', stale, (row) => row.scope + '/' + row.key + '（activation=' + row.activation + '）')
+        if (value.dryRun) lines.push('下一步：确认后传 dryRun=false 才会真正归档/标记取代（历史保留在 memory_audit）。')
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args) {
+      return mem().consolidateAsync({
+        scope: args.scope,
+        dryRun: args.dryRun !== false,
+        pruneExpiredDays: args.pruneExpiredDays,
+        duplicateThreshold: args.duplicateThreshold,
+      })
     },
   }),
 ]

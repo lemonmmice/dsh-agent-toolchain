@@ -2801,7 +2801,7 @@
   },
   {
     "name": "memory_index",
-    "description": "Index a local directory into the long-term memory vector store (incremental: skips unchanged files by mtime; skips bin/obj/node_modules). BOUNDED: each call stops at a time budget (budgetMs, default 60000) and reports how many files remain — call it again with the same path to continue (finished files are skipped by mtime, so nothing is redone). A file is indexed all-or-nothing: if the budget runs out mid-file the partial chunks are rolled back, so a half-indexed file can never silently disappear from search. PRIVACY: when a MiniMax API key is configured, file chunks are embedded via the REMOTE api.minimax.chat endpoint — indexed content leaves this machine. Fail-closed: files containing tokens/secrets are skipped before embedding and counted as sensitiveSkipped. Multiple roots coexist; indexing one directory never deletes another directory's chunks.",
+    "description": "Index a local directory into long-term memory (SQLite FTS5 + Rust vector store). Two-level incremental: unchanged mtime/config is skipped without reading the file; a changed mtime with an unchanged content sha256 only refreshes metadata (no chunking, no re-embedding). Deleted files are swept inside the same vector batch, and sensitive files are skipped fail-closed. BOUNDED: each call stops at a time budget (budgetMs, default 60000) and reports the remaining files; call again to continue. A file is indexed all-or-nothing. PRIVACY: when a remote API key is configured, file chunks are embedded via the REMOTE endpoint — indexed content leaves this machine. Multiple roots coexist.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2811,6 +2811,18 @@
         },
         "budgetMs": {
           "description": "Time budget for this call in ms (default 60000). When it runs out the call stops and reports the remaining files; call again to continue.",
+          "type": "number"
+        },
+        "force": {
+          "description": "Force a reindex even when mtime, content hash and config fingerprint are unchanged (default false).",
+          "type": "boolean"
+        },
+        "maxFileBytes": {
+          "description": "Per-file byte cap (default 2MB). Larger files are skipped and reported in sizeSkippedFiles, never silently ignored.",
+          "type": "number"
+        },
+        "concurrency": {
+          "description": "Concurrency bound 1..16 (default 4).",
           "type": "number"
         },
         "asyncJob": {
@@ -2844,7 +2856,7 @@
   },
   {
     "name": "memory_search",
-    "description": "Semantic search over indexed documents/code. Returns relevant snippets with source files. PRIVACY: queries are embedded via the configured backend — remote (api.minimax.chat) when a MiniMax API key is set, local bigram otherwise.",
+    "description": "Hybrid retrieval over workspace chunks and cognitive memories: dense + FTS5 BM25 fused with RRF, memories weighted by cognitive activation, then MMR diversity reranking. Returns sourceType, Lx-Ly line ranges, symbol/heading metadata and an explainable scoreBreakdown. mode=hybrid/vector/bm25; bigram mode or an unavailable remote embedder degrades to BM25 with a fallbackReason.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2854,6 +2866,58 @@
         "k": {
           "default": 5,
           "description": "Results count, max 10",
+          "type": "number"
+        },
+        "domain": {
+          "default": "all",
+          "description": "Search domain: all (default), workspace (indexed files) or memory (cognitive memories)",
+          "type": "string",
+          "enum": [
+            "all",
+            "workspace",
+            "memory"
+          ]
+        },
+        "scope": {
+          "description": "Memory scope filter (workspace hits are unaffected)",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Memory kind filter: fact / convention / decision / debug / procedural",
+          "type": "string"
+        },
+        "pathPrefix": {
+          "description": "Only match files whose relative or absolute path starts with this prefix",
+          "type": "string"
+        },
+        "rootDir": {
+          "description": "Only match chunks indexed under this root directory",
+          "type": "string"
+        },
+        "language": {
+          "description": "Only match this language (markdown/csharp/javascript/typescript/python/rust/sql/config/text)",
+          "type": "string"
+        },
+        "includeExpired": {
+          "description": "Include expired memories (default false)",
+          "type": "boolean"
+        },
+        "mode": {
+          "default": "hybrid",
+          "description": "Retrieval mode: hybrid (default), vector or bm25; a bigram backend automatically degrades to bm25",
+          "type": "string",
+          "enum": [
+            "hybrid",
+            "vector",
+            "bm25"
+          ]
+        },
+        "maxPerFile": {
+          "description": "Per-file/group cap during MMR (default 2; a second pass relaxes it if fewer than k results remain)",
+          "type": "number"
+        },
+        "mmrLambda": {
+          "description": "MMR relevance weight 0..1 (default 0.75; higher favors relevance, lower favors diversity)",
           "type": "number"
         }
       },
@@ -2871,7 +2935,7 @@
   },
   {
     "name": "memory_save",
-    "description": "Save a cross-session key-value memory (per scope, e.g. a project name). Same key+scope overwrites. Fail-closed: values containing tokens/API keys/secrets are rejected.",
+    "description": "Save a cognitive memory across sessions: fact / convention / decision / debug / procedural. Same key+scope creates a supersede chain (old versions stay auditable). Before writing, near-duplicate memories in the same scope are reported as potentialConflicts. Fail-closed: values or reasons containing tokens/secrets are rejected.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2886,7 +2950,7 @@
           "type": "string"
         },
         "kind": {
-          "description": "fact (default), convention or debug; debug defaults to a 14-day expiry",
+          "description": "fact (default), convention, decision, debug or procedural; debug defaults to a 14-day expiry",
           "type": "string"
         },
         "reason": {
@@ -2894,8 +2958,28 @@
           "type": "string"
         },
         "ttlDays": {
-          "description": "Expiry interval in days; zero means never expires",
+          "description": "Expiry interval in days; zero means never expires (debug defaults to 14, others to 0)",
           "type": "number"
+        },
+        "importance": {
+          "description": "Importance 0..1; omitted values use a per-kind prior (convention .85 / decision .8 / procedural .75 / fact .5 / debug .4)",
+          "type": "number"
+        },
+        "confidence": {
+          "description": "Confidence 0..1 (default 0.8)",
+          "type": "number"
+        },
+        "tags": {
+          "description": "Comma-separated tags (e.g. \"deploy,checks\"); normalized into a deduplicated array",
+          "type": "string"
+        },
+        "pinned": {
+          "description": "Pin the memory: it enters the first working-memory tier and never decays",
+          "type": "boolean"
+        },
+        "supersedes": {
+          "description": "Optional id of an older memory this entry supersedes (same-key active rows are superseded automatically)",
+          "type": "string"
         }
       },
       "required": [
@@ -2915,7 +2999,7 @@
   },
   {
     "name": "memory_recall",
-    "description": "Read a saved key-value memory.",
+    "description": "Read one active cognitive memory across sessions, returning full metadata, ISO expiresAt and an expired flag. includeHistory=true follows the supersede chain and returns old versions.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2925,6 +3009,14 @@
         "scope": {
           "default": "global",
           "type": "string"
+        },
+        "includeHistory": {
+          "description": "Include the supersede history chain (old versions) in the result.",
+          "type": "boolean"
+        },
+        "touch": {
+          "description": "When false, do not bump accessCount/lastAccessedAt (default true).",
+          "type": "boolean"
         }
       },
       "required": [
@@ -2941,7 +3033,7 @@
   },
   {
     "name": "memory_status",
-    "description": "Memory store status: chunk count, KV entries, data dir, embedding backend.",
+    "description": "Memory store status: SQLite+FTS5 chunk/file counts, memory counts by kind/status, vector store sizes, embedding backend and where data goes.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -2956,7 +3048,7 @@
   },
   {
     "name": "memory_forget",
-    "description": "Delete one KV memory entry. Use when a stored convention no longer applies, so a later session does not act on a stale decision.",
+    "description": "Forget a cognitive memory: by default only the active row is softly archived (history and memory_audit are retained; inspect with memory_list status=archived). hard=true physically deletes every version of the key.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2967,6 +3059,10 @@
         "scope": {
           "description": "Scope (default global)",
           "type": "string"
+        },
+        "hard": {
+          "description": "When true, physically delete every version of the key; default false only softly archives the active row",
+          "type": "boolean"
         }
       },
       "required": [
@@ -2977,6 +3073,129 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "memory_list",
+    "description": "List cognitive memories (read-only), filtered by scope / kind / tag / status, with expired flags and ISO expiresAt. Use it to see what conventions or decisions exist without knowing a key. Triggers: list memories / what conventions are stored.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "description": "Scope filter (omit to list every scope)",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Kind filter: fact / convention / decision / debug / procedural",
+          "type": "string"
+        },
+        "tag": {
+          "description": "Exact tag filter (SQLite JSON1 match)",
+          "type": "string"
+        },
+        "status": {
+          "default": "active",
+          "description": "Status filter: active (default), archived, superseded or all",
+          "type": "string",
+          "enum": [
+            "active",
+            "archived",
+            "superseded",
+            "all"
+          ]
+        },
+        "includeExpired": {
+          "description": "Include expired memories (default false)",
+          "type": "boolean"
+        },
+        "limit": {
+          "default": 20,
+          "description": "Result limit, default 20, maximum 1000",
+          "type": "number"
+        },
+        "offset": {
+          "description": "Pagination offset, default 0",
+          "type": "number"
+        }
+      },
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "memory_context",
+    "description": "Assemble working memory under a strict token budget (read-only) and return structured Markdown ready to inject into a prompt. Three tiers: pinned/convention/procedural, query-relevant hybrid hits, then remaining memories by cognitive activation. Over-budget items are omitted (counted), never truncated.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "default": "global",
+          "description": "Current scope (default global); the current scope ranks above global",
+          "type": "string"
+        },
+        "query": {
+          "description": "Optional query used for relevance ranking (hybrid; BM25 fallback when no vectors exist)",
+          "type": "string"
+        },
+        "tokenBudget": {
+          "default": 1200,
+          "description": "Token budget, clamped to 100..8000 (default 1200)",
+          "type": "number"
+        },
+        "includeGlobal": {
+          "description": "When false, only the current scope is assembled (default true, includes global)",
+          "type": "boolean"
+        }
+      },
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "memory_consolidate",
+    "description": "Consolidate cognitive memories (preview by default): (1) memories expired longer than pruneExpiredDays; (2) near-duplicates in the same scope (lexicalSimilarity >= duplicateThreshold), keeping a winner and superseding the rest; (3) unpinned, never-accessed debug memories with activation < 0.15. Only dryRun=false writes to the store and records memory_audit.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "description": "Consolidate only this scope (omit to scan every scope)",
+          "type": "string"
+        },
+        "dryRun": {
+          "default": true,
+          "description": "true (default) previews without writing; false archives/supersedes for real",
+          "type": "boolean"
+        },
+        "pruneExpiredDays": {
+          "default": 30,
+          "description": "Archive only after this many days past expiry (default 30)",
+          "type": "number"
+        },
+        "duplicateThreshold": {
+          "default": 0.78,
+          "description": "Jaccard threshold for near-duplicates (default 0.78)",
+          "type": "number"
+        }
+      },
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -3432,7 +3651,7 @@
   },
   {
     "name": "capture_start",
-    "description": "Start LIVE capture (the same thing the panel's \"开始实时捕获\" button does): tail the client's System.Net trace log and ingest records into the store. Use the capture_start tool (do NOT hand-roll a POST) before analysing \"traffic happening right now\" - otherwise capture_query only sees historical data. The host process owns the engine, so this goes through the loopback route (http://127.0.0.1:3080/api/dsh-api-visualizer/capture/start). The result carries `warnings` when the trace log does not exist (capture would read nothing) or when the caller-attribution side log is missing (caller will then be empty - that does NOT mean \"no caller happened\").",
+    "description": "Start LIVE capture (the same thing the panel's \"开始实时捕获\" button does): tail the client's System.Net trace log and ingest records into the store. Use the capture_start tool (do NOT hand-roll a POST) before analysing \"traffic happening right now\" - otherwise capture_query only sees historical data. One shared process owns the engine: DSH_CAPTURE_BACKEND=standalone automatically starts the bundled local companion without DeepSeek Harness; otherwise the existing DSH host is used. The result carries `warnings` when the trace log does not exist (capture would read nothing) or when the caller-attribution side log is missing (caller will then be empty - that does NOT mean \"no caller happened\").",
     "inputSchema": {
       "type": "object",
       "properties": {

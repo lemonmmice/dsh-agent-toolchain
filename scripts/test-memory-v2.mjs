@@ -1,0 +1,1725 @@
+// scripts/test-memory-v2.mjs —— dsh-memory v1.0 永久自动化测试套件（Phase 4）。
+//
+// 设计约束：
+//   · 完全离线、确定性：不联网、不读用户 ~/.dsh/memory、不依赖本机凭据；
+//     所有数据都在 os.tmpdir() 下的临时目录，跑完在 finally 里彻底清理。
+//   · 零新增 npm 依赖：只用 Node 标准库 + 仓库既有实现。
+//   · 任意断言失败 → 非零退出码；每个分组打印独立通过报告。
+//
+// 覆盖 9 组：
+//   1 Rust CompactVectorStore（f32 / SQ8）
+//   2 tokenizer.mjs
+//   3 chunker.mjs
+//   4 embed-provider.mjs（本地 mock HTTP server）
+//   5 storage-v2.mjs（SQLite WAL/FTS5 + 认知记忆 + 旧 KV 导入）
+//   6 ranker.mjs
+//   7 DshMemory 端到端
+//   8 session-start-hook.mjs
+//   9 DSH 插件 / MCP 9 工具契约
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import http from 'node:http'
+import { createHash } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { register } from 'node:module'
+
+import { CompactVectorStore } from '../plugins/dsh-memory/lib/store.mjs'
+import { tokenizeForIndex, buildFtsQuery, looksLikeCodeQuery, estimateTokens } from '../plugins/dsh-memory/lib/tokenizer.mjs'
+import { splitIntoChunks, CHUNKER_VERSION } from '../plugins/dsh-memory/lib/chunker.mjs'
+import { EmbedProvider, similarity } from '../plugins/dsh-memory/lib/embed-provider.mjs'
+import { MemoryStorageV2 } from '../plugins/dsh-memory/lib/storage-v2.mjs'
+import { rrfFuse, cognitiveActivation, lexicalSimilarity, applyDiversityAndCap } from '../plugins/dsh-memory/lib/ranker.mjs'
+import { DshMemory } from '../plugins/dsh-memory/lib/memory.mjs'
+import { loadSessionMemoryContext, buildSessionContext } from '../lib/session-start-hook.mjs'
+import { dshParameters } from '../lib/tool-registry.mjs'
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mem-test-'))
+const groups = []
+let active = null
+let checks = 0
+let failures = 0
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const norm = (value) => String(value ?? '').replace(/\\/g, '/')
+const near = (actual, expected, epsilon, message) =>
+  ok(Number.isFinite(Number(actual)) && Math.abs(Number(actual) - expected) <= epsilon,
+    message, { actual, expected, epsilon })
+
+function startGroup(name) {
+  active = { name, checks: 0, failures: [] }
+  groups.push(active)
+  console.log('\n── ' + name + ' ──')
+}
+function ok(condition, message, detail) {
+  active.checks++
+  checks++
+  if (condition) {
+    console.log('  ok   ' + message)
+  } else {
+    active.failures.push(message)
+    failures++
+    console.log('  FAIL ' + message + (detail === undefined ? '' : ' :: ' + JSON.stringify(detail)))
+  }
+}
+function eq(actual, expected, message) {
+  ok(Object.is(actual, expected), message, { actual, expected })
+}
+function throws(fn, pattern, message, async = false) {
+  const run = async () => {
+    try {
+      await fn()
+    } catch (error) {
+      ok(pattern.test(String(error?.message || error)), message, String(error?.message || error))
+      return
+    }
+    ok(false, message, 'did not throw')
+  }
+  return async ? run() : run()
+}
+async function group(name, fn) {
+  startGroup(name)
+  try {
+    await fn()
+  } catch (error) {
+    active.failures.push('未捕获异常: ' + String(error?.stack || error))
+    failures++
+    console.error(error)
+  }
+}
+function writeFile(root, relative, content) {
+  const file = path.join(root, relative)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, content, 'utf8')
+  return file
+}
+async function rmWithRetry(directory) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      fs.rmSync(directory, { recursive: true, force: true })
+      return
+    } catch (error) {
+      if (attempt === 39) throw error
+      await sleep(100)
+    }
+  }
+}
+
+/** 确定性 dense provider：走完整 embed/embedBatch 路径，但不发网络请求。 */
+class FakeEmbed {
+  constructor(dimensions = 24) {
+    this.mode = 'openai'
+    this.model = 'fake-embed-1'
+    this.baseURL = 'http://127.0.0.1:9/v1'
+    this.dimensions = dimensions
+    this.apiKey = 'test-key'
+    this.cacheDir = null
+    this.label = 'Fake (fake-embed-1)'
+  }
+  _vector(text) {
+    // 兼容上下文增强嵌入前缀（File: ... | Section: ... \n 正文）：
+    // 对正文部分做确定性哈希，使 query 与带前缀的同正文分块余弦仍接近 1。
+    const raw = String(text ?? '')
+    const body = raw.startsWith('File: ') && raw.includes('\n') ? raw.slice(raw.indexOf('\n') + 1) : raw
+    const digest = createHash('sha256').update(body).digest()
+    const out = new Array(this.dimensions)
+    for (let i = 0; i < this.dimensions; i++) out[i] = digest[i % digest.length] / 255
+    const magnitude = Math.sqrt(out.reduce((sum, value) => sum + value * value, 0)) || 1
+    return out.map((value) => value / magnitude)
+  }
+  async embed(text) { return this._vector(text) }
+  async embedBatch(texts) { return texts.map((text) => this._vector(text)) }
+}
+class FailingEmbed extends FakeEmbed {
+  async embedBatch() { throw new Error('simulated embedding outage') }
+  async embed() { throw new Error('simulated embedding outage') }
+}
+
+/** 本地 mock embedding 服务：记录每个请求体，按 handler 生成响应。 */
+async function startEmbedServer(handler) {
+  const requests = []
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (chunk) => { raw += chunk.toString('utf8') })
+    req.on('end', () => {
+      let body = null
+      try { body = JSON.parse(raw) } catch { body = null }
+      requests.push({ url: req.url, headers: req.headers, body })
+      handler(req, res, body, requests)
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = 'http://127.0.0.1:' + server.address().port + '/v1'
+  return {
+    base,
+    requests,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  }
+}
+
+const miniMaxVectors = (type, count) => Array.from({ length: count }, () =>
+  type === 'db' ? [1, 0, 0, 0] : [0, 1, 0, 0])
+
+// ---------------------------------------------------------------------------
+// 1. Rust CompactVectorStore（f32 & SQ8）
+// ---------------------------------------------------------------------------
+async function testCompactStore() {
+  const dir = path.join(tempRoot, 'compact')
+  fs.mkdirSync(dir, { recursive: true })
+
+  // 归一化 / 零向量 / NaN 拒绝
+  const store = new CompactVectorStore(dir, 'f32')
+  store.upsertBatch([
+    { id: 'unit', vector: [3, 4] },
+    { id: 'zero', vector: [0, 0] },
+  ])
+  const normalized = store.search([6, 8], 2)
+  eq(normalized[0].id, 'unit', 'f32: 检索按余弦相似度排序')
+  near(normalized[0].score, 1, 1e-6, 'f32: 输入向量被 L2 归一化 (3,4 -> 0.6,0.8)')
+  eq(normalized[1].id, 'zero', 'f32: 零向量排在后面')
+  eq(normalized[1].score, 0, 'f32: 零向量得分恒为 0')
+  eq(store.search([0, 0], 2).every((hit) => hit.score === 0), true, 'f32: 零查询合法且全部得 0')
+
+  const before = store.count()
+  await throws(() => store.upsertBatch([{ id: 'bad', vector: [1, Number.NaN] }]),
+    /non-finite|NaN/i, 'f32: NaN 向量被拒绝')
+  eq(store.count(), before, 'f32: 被拒绝的 NaN 批次没有改变库状态')
+  await throws(() => store.search([Number.NaN, 1], 1), /non-finite|NaN/i, 'f32: NaN 查询被拒绝')
+
+  // 落盘 + 同进程重载
+  const reloaded = new CompactVectorStore(dir, 'f32')
+  eq(reloaded.count(), 2, 'f32: .dshvec 二进制落盘后可重载')
+  eq(reloaded.ids().sort().join(','), 'unit,zero', 'f32: 重载后 id 集合一致')
+  near(reloaded.search([3, 4], 1)[0].score, 1, 1e-6, 'f32: 重载后检索分数一致')
+  const stats = reloaded.stats()
+  eq(stats.count, 2, 'stats: count')
+  eq(stats.dim, 2, 'stats: dim')
+  eq(stats.quantized, false, 'stats: f32 模式标记')
+  ok(stats.memoryBytes > 0, 'stats: memoryBytes 是 Rust 侧真实估算', stats.memoryBytes)
+  ok(stats.diskBytes > 32, 'stats: diskBytes 含 32B Header', stats.diskBytes)
+  eq(stats.tombstones, 0, 'stats: flush 后无墓碑')
+
+  // 损坏文件拒绝：短文件 / 坏 magic / CRC 不符
+  fs.writeFileSync(path.join(dir, 'short.dshvec'), 'not a dshvec file')
+  const shortStore = new CompactVectorStore(dir, 'short')
+  await throws(() => shortStore.count(), /dshvec/i, 'corrupt: 截断文件被拒绝')
+
+  const crcStore = new CompactVectorStore(dir, 'crc')
+  crcStore.upsertBatch([{ id: 'keep', vector: [1, 0] }])
+  const crcFile = path.join(dir, 'crc.dshvec')
+  const bytes = fs.readFileSync(crcFile)
+  bytes[bytes.length - 1] ^= 0xff
+  fs.writeFileSync(crcFile, bytes)
+  const damaged = new CompactVectorStore(dir, 'crc')
+  await throws(() => damaged.count(), /checksum|dshvec/i, 'corrupt: CRC 被篡改的文件被拒绝')
+
+  // 前置过滤 allowedIds
+  const filter = new CompactVectorStore(dir, 'filter')
+  filter.upsertBatch([
+    { id: 'a', vector: [1, 0, 0] },
+    { id: 'b', vector: [1, 0.1, 0] },
+    { id: 'c', vector: [1, 0.2, 0] },
+  ])
+  const allowed = filter.search([1, 0, 0], 3, { allowedIds: ['c', 'a'] })
+  eq(allowed.map((hit) => hit.id).sort().join(','), 'a,c', 'prefilter: 只对 allowedIds 打分')
+  eq(filter.search([1, 0, 0], 3, { allowedIds: [] }).length, 0, 'prefilter: 空候选集立即返回 []')
+  eq(filter.search([1, 0, 0], 3, { allowedIds: ['missing'] }).length, 0, 'prefilter: 不存在的 id 被忽略')
+
+  // 原生 MMR 多样性
+  const mmr = new CompactVectorStore(dir, 'mmr')
+  mmr.upsertBatch([
+    { id: 'a1', vector: [1, 0, 0, 0] },
+    { id: 'a2', vector: [0.99, 0.1, 0, 0] },
+    { id: 'b', vector: [0.707, 0, 0.707, 0] },
+  ])
+  const plain = mmr.search([0.7, 0.7, 0, 0], 2)
+  eq(plain.map((hit) => hit.id).join(','), 'a2,a1', 'mmr: 无 MMR 时两条近重复向量占据前二')
+  const diverse = mmr.search([0.7, 0.7, 0, 0], 2, { mmrLambda: 0.5 })
+  eq(diverse[0].id, 'a2', 'mmr: 首个结果仍是最高相关项')
+  eq(diverse[1].id, 'b', 'mmr: 原生 MMR 用多样性项挤掉近重复项')
+  eq(diverse.map((hit) => hit.id).includes('a1'), false, 'mmr: 近重复项不再入选')
+
+  // 前缀替换 / 删除 / 统计
+  const prefix = new CompactVectorStore(dir, 'prefix')
+  prefix.upsertBatch([
+    { id: 'file:a#0', vector: [1, 0] },
+    { id: 'file:a#1', vector: [0, 1] },
+    { id: 'file:b#0', vector: [1, 1] },
+  ])
+  eq(prefix.countPrefix('file:a#'), 2, 'prefix: countPrefix 统计前缀内活跃 id')
+  eq(prefix.removePrefix('file:a#'), 2, 'prefix: removePrefix 返回删除条数')
+  eq(prefix.count(), 1, 'prefix: 删除后只剩另一个文件')
+  eq(prefix.search([1, 0], 3).map((hit) => hit.id).join(','), 'file:b#0', 'prefix: 被删前缀不再参与检索')
+  const replaced = prefix.replacePrefix('file:b#', [{ id: 'file:b#0', vector: [0, 1] }])
+  eq(replaced, 1, 'prefix: replacePrefix 返回写入条数')
+  eq(prefix.countPrefix('file:b#'), 1, 'prefix: 替换后前缀计数正确')
+  eq(prefix.search([0, 1], 1)[0].id, 'file:b#0', 'prefix: 替换后的向量立即生效')
+  await throws(async () => prefix.replacePrefix('file:b#', [{ id: 'wrong#0', vector: [1, 0] }]),
+    /does not start with prefix/i, 'prefix: 替换 id 不在前缀内时拒绝')
+  eq(prefix.count(), 1, 'prefix: 校验失败不破坏原状态（原子性）')
+  eq(prefix.removeIds(['file:b#0']), 1, 'prefix: removeIds 精确删除')
+  eq(prefix.count(), 0, 'prefix: 删空后 count 为 0')
+  eq(prefix.stats().dim, 0, 'prefix: 删空后维度重置为 0')
+
+  // SQ8
+  const sq8 = new CompactVectorStore(dir, 'sq8', { quantized: true })
+  const source = []
+  for (let index = 0; index < 24; index++) {
+    const row = []
+    for (let d = 0; d < 8; d++) row.push(Math.sin(index * 7 + d * 1.3))
+    source.push({ id: 'q' + index, vector: row })
+  }
+  sq8.upsertBatch(source)
+  const sq8Stats = sq8.stats()
+  eq(sq8Stats.quantized, true, 'SQ8: stats 标记 quantized')
+  eq(sq8Stats.dim, 8, 'SQ8: 维度正确')
+  const exactTwin = new CompactVectorStore(dir, 'sq8-twin')
+  exactTwin.upsertBatch(source)
+  ok(sq8Stats.memoryBytes < exactTwin.stats().memoryBytes,
+    'SQ8: 每分量 1 字节 + scale，内存低于同数据 f32',
+    { sq8: sq8Stats.memoryBytes, f32: exactTwin.stats().memoryBytes })
+  ok(sq8Stats.diskBytes < exactTwin.stats().diskBytes, 'SQ8: 磁盘体积低于 f32',
+    { sq8: sq8Stats.diskBytes, f32: exactTwin.stats().diskBytes })
+  const sq8Top = sq8.search(source[5].vector, 3)
+  eq(sq8Top[0].id, 'q5', 'SQ8: 自查询命中最相似项')
+  ok(sq8Top[0].score > 0.99, 'SQ8: 自查询余弦接近 1', sq8Top[0].score)
+  const sq8Reload = new CompactVectorStore(dir, 'sq8', { quantized: true })
+  eq(sq8Reload.stats().quantized, true, 'SQ8: 文件头 flag 持久化并可重载')
+  eq(sq8Reload.search(source[5].vector, 1)[0].id, 'q5', 'SQ8: 重载后检索一致')
+}
+
+// ---------------------------------------------------------------------------
+// 2. tokenizer.mjs
+// ---------------------------------------------------------------------------
+async function testTokenizer() {
+  const camel = tokenizeForIndex('indexWorkspaceAsync')
+  ok(camel.includes('index') && camel.includes('workspace') && camel.includes('async'),
+    'camelCase: 拆成 index / workspace / async', camel)
+  ok(camel.includes('indexworkspaceasync'), 'camelCase: 保留原始整词（小写）以支持精确命中', camel)
+
+  const snake = tokenizeForIndex('FILE_TRANSACTION_BUSY')
+  ok(snake.includes('file_transaction_busy') && snake.includes('file') && snake.includes('transaction') && snake.includes('busy'),
+    'SCREAMING_SNAKE: 保留整词并拆出子词', snake)
+  eq(tokenizeForIndex('F-053').split(' ').includes('053'), true, '错误码: F-053 保留数字段 053')
+  const filePath = tokenizeForIndex('src/core/risk-engine.ts')
+  ok(filePath.includes('src') && filePath.includes('core') && filePath.includes('ts') && filePath.includes('risk'),
+    '文件路径: 按 / 与 - 拆分出目录/扩展名/子词', filePath)
+
+  const cjk = tokenizeForIndex('原子写入')
+  for (const token of ['原', '子', '写', '入', '原子', '子写', '写入']) {
+    ok(cjk.split(' ').includes(token), 'CJK: 同时产出 unigram 与 bigram —— ' + token, cjk)
+  }
+  eq(cjk.split(' ').join(','), '原,子,写,入,原子,子写,写入',
+    'CJK: token 顺序是 unigram 全量后接 bigram（空格分隔，确定性）')
+  const cjkQuery = buildFtsQuery('怎样防止密钥被写进记忆')
+  ok(cjkQuery && cjkQuery.includes('"密钥"') && !cjkQuery.includes('"写"') && !cjkQuery.includes('"记"'),
+    'FTS5: 长中文查询只产出 bigram，避免单字停用字符污染 BM25', cjkQuery)
+  eq(buildFtsQuery('锁'), '"锁"', 'FTS5: 单字中文查询仍保留 unigram')
+
+  // FTS5 特殊字符 / 操作符防注入
+  const injected = buildFtsQuery('foo AND bar) NEAR( a"b -c:NEAR* (x)^')
+  ok(injected != null && /^"[^"]+"(?: (?:OR|AND) "[^"]+")*$/.test(injected),
+    'FTS5: 每个词都被双引号包裹，操作符无法逃逸', injected)
+  const stripped = injected.replace(/"[^"]*"/g, '').replace(/ (?:OR|AND) /g, '')
+  eq(stripped, '', 'FTS5: 去掉带引号字符串与连接词后没有任何裸语法字符', stripped)
+  eq(injected.split(/ (?:OR|AND) /).every((term) => /^"[^"]*"$/.test(term)), true,
+    'FTS5: 每个带引号词都是独立 term，不会与语法字符粘连', injected)
+  eq(buildFtsQuery('   '), null, 'FTS5: 空查询返回 null')
+  eq(buildFtsQuery('"""'), null, 'FTS5: 纯引号查询返回 null')
+  eq(buildFtsQuery('a b c d', { mode: 'and' }).includes(' AND '), true, 'FTS5: mode=and 用 AND 连接')
+  eq(buildFtsQuery('a b c d', { maxTerms: 2 }).split(' OR ').length, 2, 'FTS5: maxTerms 限制词数')
+
+  eq(looksLikeCodeQuery('calculateRiskScore'), true, 'looksLikeCodeQuery: camelCase')
+  eq(looksLikeCodeQuery('FILE_TRANSACTION_BUSY'), true, 'looksLikeCodeQuery: SCREAMING_SNAKE')
+  eq(looksLikeCodeQuery('F-053'), true, 'looksLikeCodeQuery: 错误码 F-053')
+  eq(looksLikeCodeQuery('src/store.rs'), true, 'looksLikeCodeQuery: 源码路径')
+  eq(looksLikeCodeQuery('foo('), true, 'looksLikeCodeQuery: 调用形态 foo(')
+  eq(looksLikeCodeQuery('原子写入'), false, 'looksLikeCodeQuery: 中文自然语言为 false')
+  eq(looksLikeCodeQuery('how to write atomically'), false, 'looksLikeCodeQuery: 英文自然语言为 false')
+  eq(looksLikeCodeQuery(''), false, 'looksLikeCodeQuery: 空串为 false')
+
+  eq(estimateTokens(''), 0, 'estimateTokens: 空串 0')
+  eq(estimateTokens('中文'), 3, 'estimateTokens: 中文按 1.5 token/字')
+  eq(estimateTokens('abcd'), 2, 'estimateTokens: 非中文按 1/3.8 向上取整')
+  ok(estimateTokens('a中') === 2, 'estimateTokens: 中英混排确定性', estimateTokens('a中'))
+  ok(estimateTokens('x'.repeat(38)) === 10, 'estimateTokens: 38 个 ASCII = ceil(10)')
+}
+
+// ---------------------------------------------------------------------------
+// 3. chunker.mjs
+// ---------------------------------------------------------------------------
+async function testChunker() {
+  eq(CHUNKER_VERSION, 'structural/3', 'chunker: 版本号是 structural/3')
+
+  const markdown = [
+    '# 部署手册',
+    '',
+    '前言段落。',
+    '',
+    '## 发布约定',
+    '',
+    '发布前必须运行 check 脚本。',
+    '',
+    '```bash',
+    '# 这不是标题',
+    'node scripts/check.mjs',
+    '```',
+    '',
+    '### 回滚',
+    '',
+    '回滚先停服务。',
+    '',
+  ].join('\n')
+  const mdChunks = splitIntoChunks(markdown, { filePath: 'docs/deploy.md' })
+  const publish = mdChunks.find((chunk) => chunk.text.includes('发布前必须运行'))
+  eq(publish?.headingPath, '部署手册 > 发布约定', 'markdown: 两级标题生成 A > B 面包屑')
+  const fence = mdChunks.find((chunk) => chunk.text.includes('# 这不是标题'))
+  ok(Boolean(fence), 'markdown: 围栏代码块完整保留')
+  eq(fence?.headingPath, '部署手册 > 发布约定', 'markdown: 围栏内的 # 不被当成标题')
+  const rollback = mdChunks.find((chunk) => chunk.text.includes('回滚先停服务'))
+  eq(rollback?.headingPath, '部署手册 > 发布约定 > 回滚', 'markdown: 三级标题面包屑完整')
+  ok(mdChunks.every((chunk) => !String(chunk.headingPath || '').includes('这不是标题')),
+    'markdown: 面包屑从未混入围栏内文本')
+
+  const csharp = [
+    'using System;',
+    '',
+    'namespace Demo',
+    '{',
+    '    public class RiskEngine',
+    '    {',
+    '        public double Calculate(double input)',
+    '        {',
+    '            return input * 0.5;',
+    '        }',
+    '    }',
+    '',
+    '    public static class Boot',
+    '    {',
+    '        public static void Main() { }',
+    '    }',
+    '}',
+  ].join('\n')
+  const csChunks = splitIntoChunks(csharp, { filePath: 'src/RiskEngine.cs' })
+  ok(csChunks.some((chunk) => chunk.text.includes('using System;') && chunk.text.includes('namespace Demo')),
+    'csharp: 类外顶层代码（using/namespace）保留，不丢行')
+  ok(csChunks.some((chunk) => chunk.symbolName === 'RiskEngine' && chunk.symbolKind === 'class'),
+    'csharp: class 符号边界', csChunks.map((chunk) => chunk.symbolName))
+  ok(csChunks.some((chunk) => chunk.symbolName === 'RiskEngine.Calculate' && chunk.symbolKind === 'method'),
+    'csharp: 方法带 Outer.Method 符号名与 method 类型')
+  ok(csChunks.some((chunk) => chunk.symbolName === 'Boot.Main'),
+    'csharp: 第二个类的构造/方法也能定位')
+  ok(csChunks.every((chunk) => chunk.startLine >= 1 && chunk.endLine >= chunk.startLine),
+    'csharp: 行号是 1-based 闭区间')
+  ok(csChunks.every((chunk) => {
+    const range = csharp.split('\n').slice(chunk.startLine - 1, chunk.endLine).join('\n').trim()
+    return range === chunk.text
+  }), 'csharp: startLine/endLine 与 chunk.text 严格对应')
+
+  const js = [
+    "import fs from 'node:fs';",
+    '',
+    'const LIMIT = 3;',
+    '',
+    'export function riskScore(input) {',
+    '  return input * 2;',
+    '}',
+    '',
+    'export class Engine {',
+    '  run(value) {',
+    '    return riskScore(value);',
+    '  }',
+    '}',
+    '',
+    'console.log(riskScore(LIMIT));',
+  ].join('\n')
+  const jsChunks = splitIntoChunks(js, { filePath: 'src/engine.mjs' })
+  ok(jsChunks.some((chunk) => chunk.text.includes("import fs from 'node:fs'") && chunk.text.includes('const LIMIT')),
+    'javascript: 顶层 import/常量保留')
+  ok(jsChunks.some((chunk) => chunk.symbolName === 'riskScore' && chunk.symbolKind === 'function'),
+    'javascript: function 符号边界')
+  ok(jsChunks.some((chunk) => chunk.symbolName === 'Engine.run' && chunk.symbolKind === 'method'),
+    'javascript: 类方法符号名 Engine.run')
+  ok(jsChunks.some((chunk) => chunk.text.includes('console.log(riskScore(LIMIT))')),
+    'javascript: 文件末尾顶层调用保留')
+
+  const ts = [
+    'export interface RiskInput {',
+    '  weight: number;',
+    '}',
+    '',
+    'export class RiskService {',
+    '  evaluate(input: RiskInput): number {',
+    '    return input.weight * 0.5;',
+    '  }',
+    '}',
+    '',
+    'export const helper = (value: number) => value + 1;',
+  ].join('\n')
+  const tsChunks = splitIntoChunks(ts, { filePath: 'src/risk.ts' })
+  ok(tsChunks.some((chunk) => chunk.symbolName === 'RiskInput' && chunk.symbolKind === 'interface'),
+    'typescript: interface 符号边界')
+  ok(tsChunks.some((chunk) => chunk.symbolName === 'RiskService.evaluate'),
+    'typescript: 方法符号名带外层类')
+  ok(tsChunks.some((chunk) => chunk.symbolName === 'helper'),
+    'typescript: 箭头函数 const helper 被识别')
+
+  const python = [
+    'import os',
+    '',
+    'LIMIT = 3',
+    '',
+    'class Engine:',
+    '    def run(self, value):',
+    '        return value * 2',
+    '',
+    'def helper(x):',
+    '    return x + 1',
+    '',
+    'print(helper(LIMIT))',
+  ].join('\n')
+  const pyChunks = splitIntoChunks(python, { filePath: 'scripts/job.py' })
+  ok(pyChunks.some((chunk) => chunk.text.includes('import os') && chunk.text.includes('LIMIT = 3')),
+    'python: 顶层 import/常量保留')
+  ok(pyChunks.some((chunk) => chunk.symbolName === 'Engine' && chunk.symbolKind === 'class'),
+    'python: class 边界（缩进判定）')
+  ok(pyChunks.some((chunk) => chunk.symbolName === 'Engine.run'),
+    'python: 方法符号名 Engine.run')
+  ok(pyChunks.some((chunk) => chunk.symbolName === 'helper' && chunk.symbolKind === 'function'),
+    'python: 模块级函数边界')
+  ok(pyChunks.some((chunk) => chunk.text.includes('print(helper(LIMIT))')),
+    'python: 末尾顶层语句保留')
+
+  const rust = [
+    'use std::fs;',
+    '',
+    'pub const LIMIT: usize = 3;',
+    '',
+    'pub struct Store {',
+    '    count: usize,',
+    '}',
+    '',
+    'impl Store {',
+    '    pub fn search(&self) -> usize {',
+    '        self.count',
+    '    }',
+    '}',
+    '',
+    'fn helper() -> usize { LIMIT }',
+  ].join('\n')
+  const rsChunks = splitIntoChunks(rust, { filePath: 'src/lib.rs' })
+  ok(rsChunks.some((chunk) => chunk.text.includes('use std::fs;') && chunk.text.includes('pub const LIMIT')),
+    'rust: 顶层 use/const 保留')
+  ok(rsChunks.some((chunk) => chunk.symbolName === 'Store' && chunk.symbolKind === 'struct'),
+    'rust: struct 边界')
+  ok(rsChunks.some((chunk) => chunk.symbolName === 'Store.search' && chunk.symbolKind === 'method'),
+    'rust: impl 内方法符号名 Store.search')
+  ok(rsChunks.some((chunk) => chunk.symbolName === 'helper'),
+    'rust: 模块级 fn 边界')
+
+  const sql = [
+    '-- schema',
+    'CREATE TABLE users (',
+    '  id INTEGER PRIMARY KEY,',
+    '  name TEXT',
+    ');',
+    '',
+    'CREATE VIEW active_users AS',
+    'SELECT * FROM users;',
+    '',
+    'CREATE FUNCTION bump(x INTEGER) RETURNS INTEGER AS $$',
+    'BEGIN',
+    '  RETURN x + 1;',
+    'END;',
+    '$$ LANGUAGE plpgsql;',
+  ].join('\n')
+  const sqlChunks = splitIntoChunks(sql, { filePath: 'db/schema.sql' })
+  ok(sqlChunks.some((chunk) => chunk.symbolName === 'users' && chunk.symbolKind === 'table'),
+    'sql: CREATE TABLE 边界')
+  ok(sqlChunks.some((chunk) => chunk.symbolName === 'active_users'),
+    'sql: CREATE VIEW 边界')
+  const bump = sqlChunks.find((chunk) => chunk.symbolName === 'bump')
+  ok(Boolean(bump) && bump.text.includes('$$ LANGUAGE plpgsql;'),
+    'sql: PostgreSQL dollar-quote 函数体完整（不在内部分号截断）', bump?.text)
+  ok(bump?.endLine === 14, 'sql: dollar-quote 函数结束行号正确', bump?.endLine)
+
+  // 段落 overlap
+  const paragraphs = []
+  for (let index = 0; index < 14; index++) {
+    paragraphs.push('段落 ' + index + ' ' + '内容'.repeat(20))
+  }
+  const paragraphText = paragraphs.join('\n\n')
+  const pChunks = splitIntoChunks(paragraphText, { filePath: 'notes.txt', maxChars: 320, overlap: 100 })
+  ok(pChunks.length >= 3, 'paragraph: 超长普通文本被切成多块', pChunks.length)
+  const overlapped = pChunks.some((chunk, index) => index > 0 && chunk.startLine <= pChunks[index - 1].endLine)
+  ok(overlapped, 'paragraph: 相邻块产生行对齐 overlap', pChunks.map((chunk) => [chunk.startLine, chunk.endLine]))
+  ok(pChunks.every((chunk) => chunk.text.length <= 320), 'paragraph: 单块长度 <= maxChars 不变量')
+  await throws(() => splitIntoChunks('x', { maxChars: 10, overlap: 10 }), /maxChars > overlap/i,
+    'chunker: overlap >= maxChars 抛 RangeError')
+
+  const all = [...mdChunks, ...csChunks, ...jsChunks, ...tsChunks, ...pyChunks, ...rsChunks, ...sqlChunks]
+  ok(all.every((chunk) => chunk.text.length <= 800), 'invariant: 默认 maxChars=800 时所有块都不超长')
+  ok(all.every((chunk) => Number.isSafeInteger(chunk.startLine) && Number.isSafeInteger(chunk.endLine)),
+    'invariant: 行号均为整数')
+}
+
+// ---------------------------------------------------------------------------
+// 4. embed-provider.mjs
+// ---------------------------------------------------------------------------
+async function testEmbedProvider() {
+  const savedEnv = {}
+  for (const key of ['MINIMAX_CN_API_KEY', 'OPENAI_API_KEY', 'DSH_MEMORY_EMBED_API_KEY', 'DSH_MEMORY_EMBED_TIMEOUT_MS', 'DSH_HOME', 'DSH_NO_ENV_FALLBACK']) {
+    savedEnv[key] = process.env[key]
+  }
+  const servers = []
+  try {
+    // (a) 显式 apiKey:null 必须压过环境变量/凭据文件
+    process.env.MINIMAX_CN_API_KEY = 'env-minimax-key-should-not-be-used'
+    process.env.OPENAI_API_KEY = 'env-openai-key-should-not-be-used'
+    process.env.DSH_NO_ENV_FALLBACK = '1'
+    const local = new EmbedProvider({ apiKey: null, provider: 'minimax', cacheDir: path.join(tempRoot, 'embed-cache-local') })
+    eq(local.mode, 'bigram', 'apiKey:null: 即使环境里有 MiniMax key 也强制本地 bigram')
+    eq(local.apiKey, null, 'apiKey:null: 不保留任何 key')
+    const openaiLocal = new EmbedProvider({ apiKey: null, provider: 'openai' })
+    eq(openaiLocal.mode, 'bigram', 'apiKey:null: openai 模式同样不回退环境变量')
+    const localVector = await local.embed('原子写入', { inputType: 'db' })
+    eq(localVector.kind, 'bigram', 'apiKey:null: embed 返回本地 bigram 稀疏向量')
+    near(similarity(localVector, await local.embed('原子写入')), 1, 1e-12,
+      'apiKey:null: 相同文本本地相似度为 1')
+
+    // (b) MiniMax 非对称 type=db/query + 缓存按 inputType 隔离
+    const miniCache = path.join(tempRoot, 'embed-cache-minimax')
+    const mini = await startEmbedServer((req, res, body) => {
+      const vectors = miniMaxVectors(body?.type, (body?.texts || []).length)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ vectors }))
+    })
+    servers.push(mini)
+    const provider = new EmbedProvider({
+      apiKey: 'test-minimax-key',
+      provider: 'minimax',
+      baseURL: mini.base,
+      model: 'embo-01',
+      cacheDir: miniCache,
+    })
+    eq(provider.mode, 'minimax', 'minimax: 显式 key 选择 MiniMax 模式')
+    const dbVector = await provider.embed('同一段文本', { inputType: 'db' })
+    const queryVector = await provider.embed('同一段文本', { inputType: 'query' })
+    eq(mini.requests.length, 2, 'minimax: db 与 query 各发一次请求（缓存不串用）')
+    eq(mini.requests[0].body.type, 'db', 'minimax: 索引入库使用 type=db')
+    eq(mini.requests[1].body.type, 'query', 'minimax: 查询使用 type=query')
+    eq(dbVector[0], 1, 'minimax: db 向量来自 db 语义空间')
+    eq(queryVector[0], 0, 'minimax: query 向量来自 query 语义空间（没有被 db 缓存污染）')
+    eq(dbVector[1], 0, 'minimax: db 向量第二维为 0')
+    eq(queryVector[1], 1, 'minimax: query 向量第二维为 1')
+    eq((await provider.embed('同一段文本', { inputType: 'db' }))[0], 1, 'minimax: 第二次 db 命中缓存，向量正确')
+    eq((await provider.embed('同一段文本', { inputType: 'query' }))[1], 1, 'minimax: 第二次 query 命中缓存，向量正确')
+    eq(mini.requests.length, 2, 'minimax: 缓存命中后不再发请求')
+
+    // (c) batch 16 合批
+    const batchCache = path.join(tempRoot, 'embed-cache-batch')
+    const batchServer = await startEmbedServer((req, res, body) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ vectors: (body?.texts || []).map((text) => [text.length, 1, 0, 0]) }))
+    })
+    servers.push(batchServer)
+    const batchProvider = new EmbedProvider({
+      apiKey: 'test-key', provider: 'minimax', baseURL: batchServer.base, cacheDir: batchCache,
+    })
+    const twenty = Array.from({ length: 20 }, (_, index) => 'batch-text-' + index)
+    const batched = await batchProvider.embedBatch(twenty, { inputType: 'db', batchSize: 16 })
+    eq(batched.length, 20, 'batch: 返回数组与输入长度一致')
+    eq(batchServer.requests.map((request) => request.body.texts.length).join(','), '16,4',
+      'batch: 20 条按 batchSize=16 拆成 16+4 两次请求')
+    eq(batched[0][0], twenty[0].length, 'batch: 结果顺序与输入一一对应')
+
+    // (d) OpenAI 兼容模式 + 乱序 index 归一化
+    const openaiCache = path.join(tempRoot, 'embed-cache-openai')
+    const openaiServer = await startEmbedServer((req, res, body) => {
+      const count = (body?.input || []).length
+      const data = Array.from({ length: count }, (_, index) => ({
+        index,
+        embedding: [index + 1, body.dimensions || 0, 0, 0],
+      })).reverse()
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ data }))
+    })
+    servers.push(openaiServer)
+    const openai = new EmbedProvider({
+      apiKey: 'test-openai-key', provider: 'openai', baseURL: openaiServer.base,
+      model: 'text-embedding-3-small', dimensions: 4, cacheDir: openaiCache,
+    })
+    eq(openai.mode, 'openai', 'openai: provider=openai 选择兼容模式')
+    const three = await openai.embedBatch(['a', 'b', 'c'], { inputType: 'db' })
+    eq(three.map((vector) => vector[0]).join(','), '1,2,3', 'openai: 乱序 data.index 被排序回输入顺序')
+    eq(openaiServer.requests[0].body.input.length, 3, 'openai: 请求体使用 input 数组')
+    eq(openaiServer.requests[0].body.type, undefined, 'openai: 请求体没有 MiniMax 的 type 字段')
+    eq(openaiServer.requests[0].body.dimensions, 4, 'openai: dimensions 透传到请求体')
+
+    // (e) single-flight 并发去重
+    const flightCache = path.join(tempRoot, 'embed-cache-flight')
+    const flightServer = await startEmbedServer((req, res, body) => {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ vectors: (body?.texts || []).map(() => [1, 0, 0, 0]) }))
+      }, 60)
+    })
+    servers.push(flightServer)
+    const flight = new EmbedProvider({ apiKey: 'k', provider: 'minimax', baseURL: flightServer.base, cacheDir: flightCache })
+    const flightResults = await Promise.all(Array.from({ length: 6 }, () => flight.embed('duplicate query', { inputType: 'query' })))
+    eq(flightServer.requests.length, 1, 'single-flight: 6 个并发同文本请求只打一次远端')
+    eq(flightResults.every((vector) => vector[0] === 1), true, 'single-flight: 所有调用方拿到同一个向量结果')
+
+    // (f) 超时：错误里只有可操作信息，不泄漏响应体
+    const timeoutServer = await startEmbedServer((req, res) => {
+      setTimeout(() => {
+        res.writeHead(500, { 'Content-Type': 'text/plain' })
+        res.end('SECRET_RESPONSE_BODY_MARKER should never surface')
+      }, 800)
+    })
+    servers.push(timeoutServer)
+    process.env.DSH_MEMORY_EMBED_TIMEOUT_MS = '100'
+    const slow = new EmbedProvider({ apiKey: 'k', provider: 'minimax', baseURL: timeoutServer.base })
+    await throws(() => slow.embed('slow', { inputType: 'query' }), /超时|timeout/i,
+      'timeout: 超时被转换成可诊断错误', true)
+    try {
+      await slow.embed('slow2', { inputType: 'query' })
+    } catch (error) {
+      ok(!String(error.message).includes('SECRET_RESPONSE_BODY_MARKER'),
+        'timeout: 错误信息不包含远端响应体（脱敏）', error.message)
+      ok(/①|②/.test(String(error.message)), 'timeout: 错误信息给出下一步操作', error.message)
+    }
+
+    // (g) 非 2xx：状态码可见，响应体不可见
+    const errorServer = await startEmbedServer((req, res) => {
+      res.writeHead(503, { 'Content-Type': 'text/plain' })
+      res.end('SECRET_RESPONSE_BODY_MARKER')
+    })
+    servers.push(errorServer)
+    const failing = new EmbedProvider({ apiKey: 'k', provider: 'minimax', baseURL: errorServer.base })
+    let errorMessage = ''
+    try {
+      await failing.embed('x', { inputType: 'query' })
+    } catch (error) {
+      errorMessage = String(error.message)
+    }
+    ok(/HTTP 503/.test(errorMessage), 'error: 非 2xx 暴露可诊断状态码 HTTP 503', errorMessage)
+    ok(!errorMessage.includes('SECRET_RESPONSE_BODY_MARKER'), 'error: 响应体不进错误信息（脱敏）', errorMessage)
+  } finally {
+    for (const server of servers) await server.close().catch(() => {})
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. storage-v2.mjs（SQLite WAL/FTS5 + 两级增量 + 认知记忆 + 旧 KV 导入）
+// ---------------------------------------------------------------------------
+async function testStorageV2() {
+  const root = path.join(tempRoot, 'storage')
+  const ws = path.join(root, 'ws')
+  const dataDir = path.join(root, 'data')
+  fs.mkdirSync(ws, { recursive: true })
+
+  writeFile(ws, 'src/core/engine.ts', [
+    'export function verifyReleaseGate(flag: string): boolean {',
+    "  return flag === 'ok';",
+    '}',
+    '',
+    'export class GateService {',
+    '  check(flag: string) {',
+    '    return verifyReleaseGate(flag);',
+    '  }',
+    '}',
+  ].join('\n'))
+  writeFile(ws, 'docs/部署说明.md', [
+    '# 发布检查清单',
+    '',
+    '## 上线前',
+    '',
+    '发布前必须运行检查脚本并确认原子写入成功。',
+    '',
+  ].join('\n'))
+  writeFile(ws, 'docs/symbol-copy.md', '文档里也提到了 verifyReleaseGate 这个标识符，但它只是正文引用。\n')
+
+  // 5a WAL + FTS5 建表
+  const schemaDir = path.join(root, 'schema')
+  const schemaStorage = new MemoryStorageV2({ dataDir: schemaDir, project: 'schema' })
+  try {
+    const journal = schemaStorage.db.prepare('PRAGMA journal_mode').get()
+    eq(String(journal?.journal_mode).toLowerCase(), 'wal', 'sqlite: journal_mode=WAL 生效')
+    const virtual = schemaStorage.db.prepare(
+      "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('chunks_fts','memories_fts')",
+    ).all()
+    eq(virtual.length, 2, 'sqlite: chunks_fts / memories_fts 两张 FTS5 表已建立')
+    ok(virtual.every((row) => /fts5/i.test(String(row.sql))), 'sqlite: 两张表都是 FTS5 虚拟表')
+    eq(schemaStorage.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get()?.value, '2',
+      'sqlite: schema_version=2')
+  } finally {
+    schemaStorage.close()
+  }
+
+  // 5b 两级增量（mtime fast-path + touch 后 contentHash 跳过）
+  const memory = new DshMemory({ dataDir, project: 'storage', embedProvider: new FakeEmbed() })
+  try {
+    const first = await memory.indexWorkspace(ws, { budgetMs: 60000 })
+    eq(first.stoppedBy, 'done', 'incremental: 首次索引完成')
+    eq(first.files, 3, 'incremental: 枚举到 3 个文件')
+    eq(first.indexed, 3, 'incremental: 3 个文件全部索引')
+
+    const second = await memory.indexWorkspace(ws, { budgetMs: 60000 })
+    eq(second.indexed, 0, 'incremental: 第二次没有重嵌入')
+    eq(second.skipped, 3, 'incremental: Level 1 mtime 未变零读盘跳过 3 个')
+
+    const engineFile = path.join(ws, 'src/core/engine.ts')
+    await sleep(20)
+    const future = new Date(Date.now() + 5000)
+    fs.utimesSync(engineFile, future, future)
+    const touched = await memory.indexFile(engineFile, 'src/core/engine.ts', ws)
+    eq(touched.skipped, true, 'incremental: touch 后 skipped=true')
+    eq(touched.touchedOnly, true, 'incremental: Level 2 只刷新 mtime（contentHash 未变）')
+    const fast = await memory.indexFile(engineFile, 'src/core/engine.ts', ws)
+    eq(fast.fastPath, 'mtime', 'incremental: 再次调用走 Level 1 fast-path')
+
+    await sleep(20)
+    fs.appendFileSync(engineFile, '\nexport const auditMarker = "after-change";\n', 'utf8')
+    const changed = await memory.indexFile(engineFile, 'src/core/engine.ts', ws)
+    ok(changed.chunks > 0, 'incremental: 内容变化后真正重切块', changed)
+
+    // 5c 相对路径 pathPrefix + 中文标题/驼峰符号 FTS5 权重
+    const storage = memory.storage
+    const prefixed = storage.searchChunksBm25('release', { pathPrefix: 'src/core' })
+    ok(prefixed.length > 0 && prefixed.every((hit) => norm(hit.chunk.rel_path).startsWith('src/core/')),
+      'fts5: pathPrefix 按相对路径过滤', prefixed.map((hit) => hit.chunk.rel_path))
+    ok(storage.searchChunksBm25('release', { pathPrefix: 'SRC\\CORE' }).length > 0,
+      'fts5: pathPrefix 大小写与反斜杠归一化')
+
+    const chinese = storage.searchChunksBm25('发布检查')
+    ok(chinese.length > 0 && norm(chinese[0].chunk.rel_path) === 'docs/部署说明.md',
+      'fts5: 中文标题/正文 BM25 命中', chinese.map((hit) => hit.chunk.rel_path))
+    ok(chinese.some((hit) => hit.chunk.heading_path === '发布检查清单 > 上线前'),
+      'fts5: 中文标题面包屑随分块入库', chinese.map((hit) => hit.chunk.heading_path))
+
+    const symbol = storage.searchChunksBm25('verifyReleaseGate')
+    ok(symbol.length >= 1, 'fts5: 驼峰符号可检索')
+    eq(norm(symbol[0].chunk.rel_path), 'src/core/engine.ts',
+      'fts5: symbol_name 权重(3.0) 高于正文命中', symbol.map((hit) => [hit.chunk.rel_path, hit.bm25Score]))
+    ok(symbol.some((hit) => hit.chunk.symbol_name === 'verifyReleaseGate'),
+      'fts5: 命中块带 symbol_name')
+
+    // 5d 批内 sweepMissingFiles：一次事务 + 一次向量批量删除
+    const sweepRoot = path.join(root, 'sweep')
+    const sweepStorage = new MemoryStorageV2({ dataDir: sweepRoot, project: 'sweep' })
+    try {
+      const keep = path.join(sweepRoot, 'keep.ts')
+      const goneA = path.join(sweepRoot, 'gone-a.ts')
+      const goneB = path.join(sweepRoot, 'gone-b.ts')
+      sweepStorage.beginVectorBatch({ flushEvery: 200 })
+      for (const [index, absPath] of [keep, goneA, goneB].entries()) {
+        sweepStorage.replaceFileChunks({
+          absPath,
+          relPath: path.basename(absPath),
+          rootDir: sweepRoot,
+          language: 'typescript',
+          mtimeMs: Date.now(),
+          sizeBytes: 10,
+          contentHash: 'hash-' + index,
+          indexVersion: 'v1',
+          indexedAt: new Date().toISOString(),
+        }, [{ index: 0, text: 'sweep marker ' + index, startLine: 1, endLine: 1, language: 'typescript' }],
+        [[1, 0, 0, 0]])
+      }
+      eq(sweepStorage.workspaceVectors.count(), 3, 'sweep: 批量写入 3 个文件的向量')
+      const swept = sweepStorage.sweepMissingFiles((abs) => abs === keep)
+      eq(swept.deletedFiles, 2, 'sweep: 一次调用删除 2 个缺失文件')
+      ok(swept.deletedChunks >= 2, 'sweep: 返回删除的分块数', swept)
+      sweepStorage.endVectorBatch()
+      eq(sweepStorage.workspaceVectors.count(), 1, 'sweep: 向量批量删除后只剩 keep')
+      eq(sweepStorage.getFileRecord(keep)?.rel_path, 'keep.ts', 'sweep: 保留文件元数据完好')
+      eq(sweepStorage.getFileRecord(goneA), null, 'sweep: 缺失文件元数据已清理')
+    } finally {
+      sweepStorage.close()
+    }
+
+    // 5e 认知记忆：取代链 / 历史回溯 / 软归档 / 硬删 / 审计
+    const memoryDir = path.join(root, 'mem')
+    const memStorage = new MemoryStorageV2({ dataDir: memoryDir, project: 'mem' })
+    try {
+      const base = Date.now() - 10_000
+      const v1 = memStorage.saveMemory({ scope: 's', key: 'k', value: '第一版', kind: 'fact', now: base })
+      const v2 = memStorage.saveMemory({ scope: 's', key: 'k', value: '第二版', kind: 'fact', now: base + 1000 })
+      const v3 = memStorage.saveMemory({ scope: 's', key: 'k', value: '第三版', kind: 'fact', now: base + 2000 })
+      eq(v3.supersedesId, v2.id, 'memory: 新版本 supersedes 直接前驱')
+      eq(v3.supersededIds?.length, 1, 'memory: saveMemory 返回被取代 id')
+      const active = memStorage.getActiveMemory('k', 's', { touch: false })
+      eq(active.value, '第三版', 'memory: active 只返回最新版本')
+      eq(active.supersedesId, v2.id, 'memory: 取代链指向 v2')
+      const history = memStorage.getActiveMemory('k', 's', { touch: false, includeHistory: true })
+      eq(history.history.length, 2, 'memory: includeHistory 回溯 2 个旧版本')
+      eq(history.history[0].value, '第二版', 'memory: 历史链从新到旧')
+      eq(history.history[1].value, '第一版', 'memory: 历史链最旧版本保留')
+      eq(v1.id !== v2.id && v2.id !== v3.id, true, 'memory: 每次保存生成独立 id')
+      const touched = memStorage.getActiveMemory('k', 's', { touch: true })
+      eq(touched.accessCount, 1, 'memory: touch 原子累加访问计数')
+
+      const audit = memStorage.getAuditTrail({ scope: 's', key: 'k', limit: 20 })
+      eq(audit.filter((row) => row.action === 'save').length, 3, 'audit: 3 次 save 全部留痕')
+      eq(audit.filter((row) => row.action === 'supersede').length, 2, 'audit: 2 次 supersede 全部留痕')
+
+      const soft = memStorage.forgetMemory('k', 's')
+      eq(soft.deleted, 1, 'forget: 软归档只处理 active 记录')
+      eq(soft.archivedIds.length, 1, 'forget: 软归档返回 archivedIds')
+      eq(memStorage.getActiveMemory('k', 's', { touch: false }), null, 'forget: 软归档后 active 为空')
+      eq(memStorage.listMemories({ scope: 's', status: 'active' }).some((row) => row.key === 'k'), false,
+        'forget: 软归档后 active 列表不再包含该 key')
+      eq(memStorage.listMemories({ scope: 's', status: 'archived' }).some((row) => row.key === 'k'), true,
+        'forget: 软归档记录仍可按 archived 查到')
+      ok(memStorage.getMemoriesByIds([v1.id, v2.id]).size === 2, 'forget: 历史版本未被物理删除')
+
+      const hard = memStorage.forgetMemory('k', 's', { hard: true })
+      eq(hard.deleted, 3, 'forget: hard=true 物理删除该 key 全部 3 个版本')
+      eq(hard.archivedIds.length, 0, 'forget: 硬删除不返回 archivedIds')
+      eq(memStorage.listMemories({ scope: 's', status: null }).length, 0, 'forget: 硬删除后任何状态都查不到')
+      const forgetAudit = memStorage.getAuditTrail({ scope: 's', key: 'k' }).filter((row) => row.action === 'forget')
+      eq(forgetAudit.filter((row) => row.detail?.hard === false).length, 1, 'audit: 软归档写一条 hard=false 审计')
+      eq(forgetAudit.filter((row) => row.detail?.hard === true).length, 3,
+        'audit: 硬删除对 3 个版本各写一条 hard=true 审计')
+    } finally {
+      memStorage.close()
+    }
+
+    // 5f 旧 kv.jsonl 只读无损导入
+    const legacyDir = path.join(root, 'legacy')
+    const kvDir = path.join(legacyDir, 'kv')
+    fs.mkdirSync(kvDir, { recursive: true })
+    const legacyFile = path.join(kvDir, 'kv.jsonl')
+    const legacyRows = [
+      { scope: 'global', key: 'legacy-a', value: '旧记忆甲', kind: 'convention', updatedAt: Date.now() - 5000, tags: ['old'] },
+      { scope: 'proj', key: 'legacy-b', value: '旧记忆乙', kind: 'fact', updatedAt: Date.now() - 4000 },
+    ]
+    fs.writeFileSync(legacyFile, legacyRows.map((row) => JSON.stringify(row)).join('\n') + '\n', 'utf8')
+    const legacyBefore = fs.readFileSync(legacyFile, 'utf8')
+    const legacyStorage = new MemoryStorageV2({ dataDir: legacyDir, project: 'legacy' })
+    try {
+      const imported = legacyStorage.importLegacyKvIfNeeded(kvDir)
+      eq(imported.imported, true, 'legacy: 首次调用执行导入')
+      eq(imported.count, 2, 'legacy: 导入 2 条')
+      eq(imported.source, 'kv.jsonl', 'legacy: 来源是 kv.jsonl')
+      eq(fs.readFileSync(legacyFile, 'utf8'), legacyBefore, 'legacy: 旧文件字节级未被改写（只读）')
+      eq(legacyStorage.getActiveMemory('legacy-a', 'global', { touch: false })?.value, '旧记忆甲',
+        'legacy: 导入内容可 recall')
+      eq(legacyStorage.getAuditTrail({ scope: 'global', key: 'legacy-a' })[0]?.action, 'import',
+        'legacy: 导入写审计')
+      const again = legacyStorage.importLegacyKvIfNeeded(kvDir)
+      eq(again.imported, false, 'legacy: 第二次导入被标记阻止')
+      eq(again.reason, 'already_marked', 'legacy: 幂等标记 already_marked')
+      eq(legacyStorage.listMemories({ scope: 'proj' }).length, 1, 'legacy: 多 scope 记忆完整保留')
+    } finally {
+      legacyStorage.close()
+    }
+  } finally {
+    memory.close()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. ranker.mjs
+// ---------------------------------------------------------------------------
+async function testRanker() {
+  const fused = rrfFuse({
+    denseHits: [{ id: 'a', score: 0.9 }, { id: 'b', score: 0.8 }],
+    bm25Hits: [{ id: 'b', bm25Score: 3 }, { id: 'c', bm25Score: 2 }],
+  })
+  eq(fused.map((row) => row.id).join(','), 'b,a,c', 'RRF: 双路命中项排第一，按 rrf 降序')
+  near(fused[0].rrf, 1 / 62 + 1 / 61, 1e-12, 'RRF: 公式 = 1/(k+rank_dense) + 1/(k+rank_bm25)')
+  near(fused[0].rrfNorm, (1 / 62 + 1 / 61) / (2 / 61), 1e-12, 'RRF: rrfNorm 以双路第 1 名为基准')
+  eq(fused[1].denseRank, 1, 'RRF: 单路命中项保留 denseRank')
+  eq(fused[1].bm25Rank, null, 'RRF: 另一路缺阵时 rank 为 null')
+  eq(fused[0].denseRank, 2, 'RRF: b 的 denseRank=2')
+  eq(fused[0].bm25Rank, 1, 'RRF: b 的 bm25Rank=1')
+
+  const deduped = rrfFuse({ denseHits: [{ id: 'a', score: 1 }, { id: 'a', score: 0.1 }] })
+  eq(deduped.length, 1, 'RRF: 同一路重复 id 只计一次')
+  eq(deduped[0].denseRank, 1, 'RRF: 重复 id 取最好名次')
+  const tied = rrfFuse({ denseHits: [{ id: 'z', score: 1 }], bm25Hits: [{ id: 'a', bm25Score: 1 }] })
+  eq(tied.map((row) => row.rrf).every((value) => Math.abs(value - 1 / 61) < 1e-12), true,
+    'RRF: 两路各有一条第 1 名时 rrf 完全相同')
+  eq(tied.map((row) => row.id).join(','), 'a,z', 'RRF: 同分按 id 字典序稳定排序')
+
+  const now = Date.now()
+  const fresh = cognitiveActivation({ kind: 'fact', importance: 0.5, confidence: 0.8, accessCount: 0, updatedAt: now }, now)
+  near(fresh.activation, 0.752, 0.01, 'ACT-R: 新鲜 fact 激活度 ≈ 0.752')
+  const oldDebug = cognitiveActivation({ kind: 'debug', importance: 0.4, confidence: 0.8, accessCount: 0, updatedAt: now - 45 * 86400000 }, now)
+  ok(oldDebug.activation < 0.15, 'ACT-R: 45 天未访问 debug 衰减到 0.15 以下', oldDebug)
+  ok(oldDebug.recency < 0.05, 'Ebbinghaus: debug 的 λ=0.07，45 天 recency 很低', oldDebug.recency)
+
+  const noExpiry = cognitiveActivation({ kind: 'fact', importance: 0.5, confidence: 0.8, accessCount: 0, updatedAt: now, expiresAt: null }, now)
+  eq(noExpiry.expiredPenalty, 1, 'expiresAt:null 永不过期，不被误判为 1970 年过期')
+  near(noExpiry.activation, fresh.activation, 1e-12, 'expiresAt:null 不会降低激活度')
+  const expired = cognitiveActivation({ kind: 'fact', importance: 0.5, confidence: 0.8, accessCount: 0, updatedAt: now, expiresAt: now - 1000 }, now)
+  eq(expired.expiredPenalty, 0.35, 'expiresAt: 已过期记忆被乘 0.35 降权')
+  near(expired.activation, fresh.activation * 0.35, 1e-6, 'expiresAt: 过期惩罚精确等于 0.35 倍')
+
+  const pinned = cognitiveActivation({ kind: 'debug', pinned: true, updatedAt: now - 999 * 86400000 }, now)
+  eq(pinned.recency, 1, 'pinned: 免疫时间衰减（recency 恒为 1）')
+  ok(pinned.activation > oldDebug.activation, 'pinned: 旧置顶记忆仍高于同类未置顶旧记忆')
+
+  const used = cognitiveActivation({ kind: 'fact', importance: 0.5, confidence: 0.8, accessCount: 20, updatedAt: now }, now)
+  ok(used.reinforcement > 1.4, 'ACT-R: accessCount=20 产生访问强化', used.reinforcement)
+  ok(used.activation > fresh.activation, 'ACT-R: 高频召回事实排名高于同龄零访问事实')
+
+  eq(lexicalSimilarity('发布前必须检查', '发布前必须检查'), 1, 'lexical: 相同文本 Jaccard=1')
+  eq(lexicalSimilarity('alpha beta', 'gamma delta'), 0, 'lexical: 无交集 Jaccard=0')
+  eq(lexicalSimilarity('', ''), 0, 'lexical: 空 vs 空返回 0（无证据）')
+
+  const capped = applyDiversityAndCap([
+    { id: 'a1', score: 0.9, meta: { file: 'a', text: 'alpha beta gamma' } },
+    { id: 'a2', score: 0.89, meta: { file: 'a', text: 'alpha beta delta' } },
+    { id: 'b1', score: 0.5, meta: { file: 'b', text: 'zeta eta theta' } },
+  ], { k: 2, maxPerFile: 1, mmrLambda: 0.75 })
+  eq(capped.length, 2, 'Per-File Cap: 返回 k 条')
+  eq(new Set(capped.map((item) => item.meta.file)).size, 2, 'Per-File Cap: 每个文件最多 1 条')
+  eq(capped.every((item) => item.scoreBreakdown.mmrSelected === true), true, 'MMR: 选中项标记 mmrSelected')
+  eq(capped[0].score, 0.9, 'MMR: 保留原始 score 不被改写')
+  eq(capped[0].scoreBreakdown.final, undefined, 'MMR: 不虚构 scoreBreakdown.final')
+
+  const filled = applyDiversityAndCap([
+    { id: 'a1', score: 0.9, meta: { file: 'a', text: '甲' } },
+    { id: 'a2', score: 0.8, meta: { file: 'a', text: '乙' } },
+  ], { k: 2, maxPerFile: 1 })
+  eq(filled.length, 2, 'Per-File Cap: 第二轮放宽上限补足 k，绝不缺结果')
+
+  const diverse = applyDiversityAndCap([
+    { id: 'a1', score: 0.9, meta: { file: 'a', text: 'alpha beta gamma delta' } },
+    { id: 'a2', score: 0.85, meta: { file: 'b', text: 'alpha beta gamma delta epsilon' } },
+    { id: 'b1', score: 0.7, meta: { file: 'c', text: 'zeta eta theta iota' } },
+  ], { k: 2, maxPerFile: 5, mmrLambda: 0.5 })
+  eq(diverse.map((item) => item.id).join(','), 'a1,b1',
+    'MMR: 近似重复文本被多样性项挤掉（不同文件也会去重）')
+
+  eq(applyDiversityAndCap([], { k: 3 }).length, 0, 'MMR: 空候选返回 []')
+  eq(applyDiversityAndCap([{ id: 'a', score: 1 }], { k: 0 }).length, 0, 'MMR: k=0 返回 []')
+}
+
+// ---------------------------------------------------------------------------
+// 7. DshMemory 端到端
+// ---------------------------------------------------------------------------
+async function testDshMemory() {
+  const root = path.join(tempRoot, 'e2e')
+  const ws = path.join(root, 'ws')
+  const dataDir = path.join(root, 'data')
+  const tempHome = path.join(root, 'home')
+  fs.mkdirSync(ws, { recursive: true })
+  fs.mkdirSync(tempHome, { recursive: true })
+
+  const guideFile = writeFile(ws, 'docs/guide.md', [
+    '# 部署手册',
+    '',
+    '## 发布约定',
+    '',
+    '发布前必须运行 node scripts/check.mjs 守卫脚本。',
+    '',
+  ].join('\n'))
+  writeFile(ws, 'src/Risk.cs', [
+    'namespace Demo {',
+    '  public class RiskEngine {',
+    '    public double Calculate(double input) { return input * 0.5; }',
+    '  }',
+    '}',
+  ].join('\n'))
+  writeFile(ws, 'src/engine.ts', [
+    'export class Engine {',
+    '  computeRiskScore(input: number): number {',
+    '    return input * 2;',
+    '  }',
+    '}',
+  ].join('\n'))
+  writeFile(ws, 'src/lib.rs', [
+    'pub struct CompactStore {',
+    '    rows: usize,',
+    '}',
+    '',
+    'impl CompactStore {',
+    '    pub fn search(&self) -> usize { self.rows }',
+    '}',
+  ].join('\n'))
+  writeFile(ws, 'src/tool.mjs', [
+    'export async function indexWorkspaceAsync(root) {',
+    '  return root;',
+    '}',
+  ].join('\n'))
+  writeFile(ws, 'scripts/job.py', [
+    'def consolidate_memories(rows):',
+    '    return [row for row in rows if row]',
+  ].join('\n'))
+  writeFile(ws, 'db/schema.sql', [
+    'CREATE TABLE memories (',
+    '  id TEXT PRIMARY KEY,',
+    '  value TEXT',
+    ');',
+  ].join('\n'))
+  writeFile(ws, 'code/sample.js', [
+    'export class RiskEngine {',
+    '  calculateRiskScore(input) {',
+    '    return input.weight * 0.5;',
+    '  }',
+    '}',
+  ].join('\n'))
+  writeFile(ws, 'sub/nested.md', '# 嵌套文档\n\n这是 sub 目录下的中文语义检索目标：原子写入与批量提交。\n')
+  writeFile(ws, 'dense.txt', 'semantic needle phrase')
+  writeFile(ws, 'remove-me.md', '# 待删文件\n\nremove me marker 唯一标记\n')
+  writeFile(ws, 'secret.md', '# 敏感文件\n\ninternal secret ghp_abcdefghijklmnopqrstuvwxyz0123456789\n')
+
+  const memory = new DshMemory({ dataDir, project: 'e2e', embedProvider: new FakeEmbed() })
+  let bigramMemory = null
+  try {
+    // 工作区索引：.rs / .cs / .mjs / .md 全覆盖
+    const first = await memory.indexWorkspace(ws, { budgetMs: 60000 })
+    eq(first.stoppedBy, 'done', 'index: 首次索引完成')
+    eq(first.files, 12, 'index: 枚举到 12 个文件（含敏感与待删）')
+    eq(first.indexed, 11, 'index: 11 个正常文件已索引')
+    eq(first.sensitiveSkipped, 1, 'index: 敏感文件 fail-closed 跳过')
+    eq(first.failedFiles.length, 0, 'index: 没有失败文件', first.failedFiles)
+    eq(memory.storage.getFileRecord(path.join(ws, 'src/lib.rs'))?.language, 'rust', 'index: .rs 识别为 rust')
+    eq(memory.storage.getFileRecord(path.join(ws, 'src/Risk.cs'))?.language, 'csharp', 'index: .cs 识别为 csharp')
+    eq(memory.storage.getFileRecord(path.join(ws, 'src/tool.mjs'))?.language, 'javascript', 'index: .mjs 识别为 javascript')
+
+    const second = await memory.indexWorkspace(ws, { budgetMs: 60000 })
+    eq(second.indexed, 0, 'index: 第二次零重嵌入')
+    eq(second.skipped, 11, 'index: Level 1 跳过 11 个')
+    eq(second.sensitiveSkipped, 1, 'index: 敏感文件仍被拦截')
+
+    await sleep(20)
+    const future = new Date(Date.now() + 5000)
+    fs.utimesSync(guideFile, future, future)
+    const touched = await memory.indexFile(guideFile, 'docs/guide.md', ws)
+    eq(touched.touchedOnly, true, 'index: touch 后只刷新 mtime（Level 2）')
+    const fast = await memory.indexFile(guideFile, 'docs/guide.md', ws)
+    eq(fast.fastPath, 'mtime', 'index: 再次调用零读盘（Level 1）')
+
+    await sleep(20)
+    fs.appendFileSync(guideFile, '\n新增 delta marker：索引后追加的一段内容。\n', 'utf8')
+    const changed = await memory.indexWorkspace(ws, { budgetMs: 60000 })
+    ok(changed.indexed >= 1, 'index: 内容变化后重索引', changed)
+    const deltaHits = await memory.search('delta marker', 5, { domain: 'workspace' })
+    ok(deltaHits.some((hit) => norm(hit.meta.file) === 'docs/guide.md' && hit.meta.text.includes('delta marker')),
+      'index: 新内容可被检索到', deltaHits.map((hit) => hit.meta.file))
+
+    fs.unlinkSync(path.join(ws, 'remove-me.md'))
+    const swept = await memory.indexWorkspace(ws, { budgetMs: 60000 })
+    ok(swept.deleted >= 1, 'index: 批内清扫删除文件的分块', swept)
+    const removedHits = await memory.search('remove me marker 唯一标记', 10, { domain: 'workspace' })
+    ok(!removedHits.some((hit) => hit.meta.file === 'remove-me.md'), 'index: 已删除文件不再出现在检索结果')
+    const secretHits = await memory.search('internal secret', 10, { domain: 'workspace' })
+    ok(!secretHits.some((hit) => hit.meta.file === 'secret.md'), 'index: 敏感文件内容从未进入索引/检索')
+    eq(memory.storage.searchChunksBm25('ghp_abcdefghijklmnopqrstuvwxyz').length, 0, 'index: 敏感 token 不在 FTS5 索引里')
+
+    const forced = await memory.indexWorkspace(ws, { budgetMs: 60000, force: true })
+    eq(forced.skipped, 0, 'index: force=true 不做跳过')
+    eq(forced.indexed, 10, 'index: force=true 重索引删除后剩余的 10 个正常文件')
+
+    // 混合检索：domain / mode / pathPrefix / scoreBreakdown / freshness
+    const hybrid = await memory.searchDetailed('发布前 部署约定', 5)
+    eq(hybrid.effectiveMode, 'hybrid', 'search: 远端 embedder 下 hybrid 生效')
+    ok(hybrid.hits.some((hit) => norm(hit.meta.file) === 'docs/guide.md'),
+      'search: 中文语义/词法命中 docs/guide.md', hybrid.hits.map((hit) => hit.meta.file))
+    ok(hybrid.hits.every((hit) => hit.sourceType === 'workspace'), 'search: domain 默认为 workspace+memory，但当前只命中 workspace')
+    const breakdown = hybrid.hits[0].scoreBreakdown
+    for (const key of ['final', 'rrf', 'rrfNorm', 'denseRank', 'denseScore', 'bm25Rank', 'bm25Score',
+      'recency', 'reinforcement', 'importance', 'confidence', 'mmrSelected', 'mode']) {
+      ok(Object.hasOwn(breakdown, key), 'search: scoreBreakdown 含 ' + key, breakdown)
+    }
+    eq(breakdown.final, hybrid.hits[0].score, 'search: scoreBreakdown.final 与 score 一致')
+    eq(breakdown.mode, 'hybrid', 'search: scoreBreakdown.mode=hybrid')
+    ok(hybrid.hits[0].meta.startLine >= 1 && hybrid.hits[0].meta.endLine >= hybrid.hits[0].meta.startLine,
+      'search: 命中带 1-based 行号', hybrid.hits[0].meta)
+
+    const codeHits = await memory.searchDetailed('calculateRiskScore', 5, { pathPrefix: 'code', domain: 'workspace' })
+    ok(codeHits.hits.length > 0 && codeHits.hits.every((hit) => norm(hit.meta.file).startsWith('code/')),
+      'search: pathPrefix 只返回 code/ 下的分块', codeHits.hits.map((hit) => hit.meta.file))
+    const symbolHit = codeHits.hits.find((hit) => norm(hit.meta.file) === 'code/sample.js')
+    ok(Boolean(symbolHit), 'search: 代码符号精确查找命中 code/sample.js')
+    ok(String(symbolHit?.meta?.symbolName || '').includes('calculateRiskScore'),
+      'search: 命中带符号名', symbolHit?.meta?.symbolName)
+
+    const vectorHits = await memory.searchDetailed('semantic needle phrase', 5, { mode: 'vector', domain: 'workspace' })
+    eq(vectorHits.effectiveMode, 'vector', 'search: mode=vector 生效')
+    const denseHit = vectorHits.hits.find((hit) => hit.meta.file === 'dense.txt')
+    ok(Boolean(denseHit), 'search: 向量检索命中 dense.txt', vectorHits.hits.map((hit) => hit.meta.file))
+    ok(denseHit && denseHit.scoreBreakdown.denseScore > 0.99, 'search: vector 模式按正数余弦定分',
+      denseHit?.scoreBreakdown)
+
+    const bm25Hits = await memory.searchDetailed('原子写入', 5, { mode: 'bm25', domain: 'workspace' })
+    eq(bm25Hits.effectiveMode, 'bm25', 'search: mode=bm25 生效')
+    ok(bm25Hits.hits.some((hit) => norm(hit.meta.file) === 'sub/nested.md'),
+      'search: BM25 命中中文文档', bm25Hits.hits.map((hit) => hit.meta.file))
+    ok(bm25Hits.hits.every((hit) => hit.scoreBreakdown.denseRank === null), 'search: bm25 模式不查 dense 向量')
+
+    // freshness：索引后改文件但不重索引（阈值 1 秒）
+    await sleep(1200)
+    fs.appendFileSync(guideFile, '\n索引之后又改了一行（freshness 检测目标）。\n', 'utf8')
+    const stale = await memory.searchDetailed('发布前 部署约定', 5, { domain: 'workspace' })
+    ok(stale.freshness.staleFiles.map(norm).includes('docs/guide.md'),
+      'search: freshness 标出索引后被修改的文件', stale.freshness)
+    ok(typeof stale.freshness.note === 'string' && stale.freshness.note.includes('索引快照'),
+      'search: freshness 给出人话警告')
+    await memory.indexWorkspace(ws, { budgetMs: 60000 })
+
+    // 本地 bigram：自动降级为 BM25，且不联网
+    const bigramDir = path.join(root, 'bigram-data')
+    const bigramWs = path.join(root, 'bigram-ws')
+    fs.mkdirSync(bigramWs, { recursive: true })
+    fs.writeFileSync(path.join(bigramWs, 'note.md'), '# 本地\n\n本地 bigram 降级检索目标。\n', 'utf8')
+    bigramMemory = new DshMemory({
+      dataDir: bigramDir,
+      project: 'bigram',
+      embedProvider: new EmbedProvider({ cacheDir: path.join(root, 'bigram-cache'), apiKey: null }),
+    })
+    eq(bigramMemory.embed.mode, 'bigram', 'search: bigram provider 就绪')
+    await bigramMemory.indexWorkspace(bigramWs, { budgetMs: 30000 })
+    const bigramSearch = await bigramMemory.searchDetailed('本地 bigram 降级', 5)
+    eq(bigramSearch.effectiveMode, 'bm25', 'search: bigram 自动以 bm25 为有效模式')
+    ok(String(bigramSearch.fallbackReason || '').includes('bigram'), 'search: bigram 给出 fallbackReason',
+      bigramSearch.fallbackReason)
+    ok(bigramSearch.hits.some((hit) => hit.meta.file === 'note.md'), 'search: bigram BM25 命中本地文档')
+
+    // 认知记忆全生命周期
+    const convention1 = await memory.rememberAsync('deploy-convention', '发布前必须运行 node scripts/check.mjs 守卫脚本', 'global', {
+      kind: 'convention', reason: '项目红线', tags: '发布, 检查', pinned: true,
+    })
+    eq(convention1.kind, 'convention', 'memory: 保存 convention')
+    eq(convention1.pinned, true, 'memory: pinned 生效')
+    eq(convention1.expiresAt, null, 'memory: convention 默认不过期')
+    ok(Array.isArray(convention1.supersededIds), 'memory: 输出 supersededIds')
+    ok(Array.isArray(convention1.potentialConflicts), 'memory: 输出 potentialConflicts')
+
+    const fact = await memory.rememberAsync('fact-unknown-key', '部署窗口固定在每周四晚上', 'global', {
+      kind: 'fact', importance: 0.6, tags: ['部署'],
+    })
+    eq(fact.importance, 0.6, 'memory: importance 透传')
+    ok(Array.isArray(fact.tags) && fact.tags.includes('部署'), 'memory: tags 规范化为数组')
+
+    const semantic = await memory.searchDetailed('每周四', 5, { domain: 'memory' })
+    ok(semantic.hits.some((hit) => hit.sourceType === 'memory' && hit.memory.key === 'fact-unknown-key'),
+      'memory: 不知道 key 也能用语义/词法检索找回', semantic.hits.map((hit) => hit.memory?.key))
+    ok(semantic.hits.every((hit) => hit.sourceType === 'memory'), 'memory: domain=memory 只返回记忆')
+    const memBreakdown = semantic.hits[0].scoreBreakdown
+    ok(memBreakdown.activation != null && memBreakdown.recency != null && memBreakdown.reinforcement != null,
+      'memory: scoreBreakdown 带认知激活明细', memBreakdown)
+
+    const convention2 = await memory.rememberAsync('deploy-convention',
+      '发布前必须运行 node scripts/check.mjs 与 node --check 守卫脚本', 'global', {
+        kind: 'convention', reason: '项目红线（更新）', pinned: true,
+      })
+    ok(convention2.supersededIds.length >= 1, 'memory: 同 key 更新形成取代链', convention2.supersededIds)
+    const recalled = await memory.recallAsync('deploy-convention', 'global', { includeHistory: true })
+    ok(recalled && recalled.key === 'deploy-convention', 'memory: recall 取回 active 记忆')
+    ok(Array.isArray(recalled?.history) && recalled.history.length >= 1, 'memory: includeHistory 返回旧版本',
+      recalled?.history?.length)
+    ok(recalled?.history?.[0]?.value.includes('守卫脚本'), 'memory: 历史版本保留旧内容')
+    eq(await memory.recallAsync('deploy-convention', 'global', { includeHistory: false }).then((row) => row.value.includes('node --check')),
+      true, 'memory: active 版本是新内容')
+
+    const conflictA = await memory.rememberAsync('conflict-a', '所有发布必须经过双人复核流程', 'global', { kind: 'decision' })
+    const conflictB = await memory.rememberAsync('conflict-b', '所有发布必须经过双人复核流程', 'global', { kind: 'decision' })
+    ok(conflictA.potentialConflicts.every((row) => row.key !== 'conflict-b'), 'memory: 先写的记录不会预知后写记录')
+    ok(conflictB.potentialConflicts.some((row) => row.key === 'conflict-a'),
+      'memory: 不同 key 高相似写时冲突警示', conflictB.potentialConflicts)
+    ok(conflictB.potentialConflicts[0].similarity >= 0.65, 'memory: 冲突相似度达到阈值',
+      conflictB.potentialConflicts[0])
+
+    const listed = await memory.listMemoriesAsync({ scope: 'global' })
+    ok(listed.length >= 4, 'memory: listMemoriesAsync 列出记忆', listed.length)
+    ok(listed.every((row) => Object.hasOwn(row, 'expired') && Object.hasOwn(row, 'expiresAt')),
+      'memory: 列表带 expired 与 ISO expiresAt')
+    ok(memory.listMemories({ scope: 'global', kind: 'convention' }).every((row) => row.kind === 'convention'),
+      'memory: listMemories 按 kind 过滤')
+
+    const merged = await memory.searchDetailed('发布前 检查', 10, { domain: 'all' })
+    ok(merged.hits.some((hit) => hit.sourceType === 'workspace')
+      && merged.hits.some((hit) => hit.sourceType === 'memory'),
+      'search: domain=all 同时返回 workspace 与 memory', merged.hits.map((hit) => hit.sourceType))
+    ok(merged.hits.every((hit, index) => index === 0 || merged.hits[index - 1].score >= hit.score),
+      'search: 两来源合并后按最终分降序')
+
+    // 同步 API 与 embedding 去向
+    const syncSaved = memory.remember('sync-key', '同步保存的一条记忆', 'global', { kind: 'fact' })
+    ok(Boolean(syncSaved.id) && Array.isArray(syncSaved.potentialConflicts), 'memory: 同步 remember 返回完整行')
+    eq(memory.recall('sync-key')?.value, '同步保存的一条记忆', 'memory: 同步 recall 取回')
+    eq(memory.forget('sync-key').deleted, 1, 'memory: 同步 forget 软归档')
+    ok(memory.assembleContext({ scope: 'global', tokenBudget: 200 }).items.length > 0,
+      'context: 同步 assembleContext 可用')
+    eq(memory.consolidate({ scope: 'global', dryRun: true }).dryRun, true, 'consolidate: 同步 consolidate 可用')
+    ok(String(memory.embeddingStatus().embedEndpoint).startsWith('remote (http'),
+      'status: openai 后端 embedEndpoint 是 remote(baseURL)', memory.embeddingStatus())
+    eq(bigramMemory.embeddingStatus().embedEndpoint, 'local', 'status: bigram 后端 embedEndpoint=local')
+
+    // 工作记忆：三层 + 跨 scope 排序 + 严格 Token 预算
+    await memory.rememberAsync('proc-1', 'proj-x 流程：先取记忆再动手，避免凭会话记忆猜。', 'proj-x', {
+      kind: 'procedural', pinned: true,
+    })
+    for (let index = 0; index < 8; index++) {
+      await memory.rememberAsync('proj-fact-' + index,
+        'proj-x 的第 ' + index + ' 条较长的普通事实内容，用来把 Token 预算撑爆并验证 omittedCount。',
+        'proj-x', { kind: 'fact', importance: 0.3 })
+    }
+    const context = await memory.assembleContextAsync({ scope: 'proj-x', query: '发布 流程', tokenBudget: 160 })
+    ok(context.usedTokens <= context.tokenBudget, 'context: usedTokens 不超过 tokenBudget',
+      { used: context.usedTokens, budget: context.tokenBudget })
+    ok(context.items.length > 0, 'context: 装配出条目', context.items.length)
+    ok(context.omittedCount > 0, 'context: 超预算条目计入 omittedCount', context.omittedCount)
+    ok(context.text.startsWith('[dsh-memory 工作记忆]'), 'context: text 是可直接注入的 Markdown')
+    eq(context.tiers.length, 3, 'context: 三层优先级元数据')
+    eq(context.items[0].tier, 1, 'context: 第一条永远是 Tier 1')
+    eq(context.items[0].scope, 'proj-x', 'context: 当前 scope 的置顶/流程优先于 global')
+    ok(context.items.every((item, index) => index === 0 || item.tier >= context.items[index - 1].tier),
+      'context: Tier 1 永远排在 Tier 3 之前（tier 单调不减）', context.items.map((item) => item.tier))
+    const globalIndex = context.items.findIndex((item) => item.scope === 'global')
+    const scopeIndex = context.items.findIndex((item) => item.scope === 'proj-x')
+    ok(scopeIndex >= 0 && (globalIndex < 0 || scopeIndex < globalIndex), 'context: 跨 scope 排序当前 scope 优先')
+
+    for (const budget of [150, 400, 1200]) {
+      const assembled = await memory.assembleContextAsync({ scope: 'proj-x', query: '发布 流程', tokenBudget: budget })
+      ok(assembled.usedTokens <= budget, 'context: budget=' + budget + ' 时 usedTokens <= tokenBudget',
+        { used: assembled.usedTokens, budget })
+      ok(assembled.items.every((item, index) => index === 0 || item.tier >= assembled.items[index - 1].tier),
+        'context: budget=' + budget + ' 时 Tier 顺序保真')
+    }
+
+    // 离线整合：dryRun 预览 + 执行过期/重复/陈旧 debug
+    const now = Date.now()
+    memory.storage.saveMemory({ scope: 'global', key: 'expired-old', value: '过期 40 天的记忆内容', kind: 'fact', expiresAt: now - 40 * 86400000 })
+    await memory.rememberAsync('dup-winner', '重复内容 完全一致 ABC', 'global', { kind: 'fact', pinned: true, importance: 0.9 })
+    await memory.rememberAsync('dup-loser', '重复内容 完全一致 ABC', 'global', { kind: 'fact', importance: 0.2 })
+    memory.storage.saveMemory({ scope: 'global', key: 'stale-debug', value: '临时调试信息 已无用', kind: 'debug' })
+    memory.storage.db.prepare(
+      'UPDATE memories SET created_at = ?, updated_at = ?, last_accessed_at = NULL, access_count = 0 WHERE scope = ? AND key = ?',
+    ).run(now - 400 * 86400000, now - 400 * 86400000, 'global', 'stale-debug')
+
+    const preview = await memory.consolidateAsync({ scope: 'global', dryRun: true })
+    eq(preview.dryRun, true, 'consolidate: dryRun 预览不写库')
+    ok(preview.expiredToArchive.some((row) => row.key === 'expired-old'), 'consolidate: 识别过期记忆',
+      preview.expiredToArchive)
+    ok(preview.duplicatesToMerge.some((row) => row.key === 'dup-loser' && row.supersededByKey === 'dup-winner'),
+      'consolidate: 识别近似重复并选 pinned 胜出', preview.duplicatesToMerge)
+    ok(preview.staleToArchive.some((row) => row.key === 'stale-debug'), 'consolidate: 识别陈旧 debug',
+      preview.staleToArchive)
+    ok(!preview.expiredToArchive.some((row) => row.key === 'dup-winner')
+      && !preview.duplicatesToMerge.some((row) => row.key === 'deploy-convention')
+      && !preview.staleToArchive.some((row) => row.key === 'deploy-convention'),
+      'consolidate: 活跃置顶/约定记忆 0 误伤')
+
+    const applied = await memory.consolidateAsync({ scope: 'global', dryRun: false })
+    eq(applied.dryRun, false, 'consolidate: dryRun=false 执行')
+    ok(applied.archived >= 3, 'consolidate: 至少归档/取代 3 条', applied.archived)
+    eq(await memory.recallAsync('expired-old'), null, 'consolidate: 过期记忆已不在 active')
+    const archived = memory.listMemories({ scope: 'global', status: 'archived', includeExpired: true })
+    ok(archived.some((row) => row.key === 'expired-old') && archived.some((row) => row.key === 'stale-debug'),
+      'consolidate: 归档状态可查', archived.map((row) => row.key))
+    const superseded = memory.listMemories({ scope: 'global', status: 'superseded' })
+    ok(superseded.some((row) => row.key === 'dup-loser'), 'consolidate: 重复项标记 superseded',
+      superseded.map((row) => row.key))
+    ok(memory.listMemories({ scope: 'global', status: 'active' }).some((row) => row.key === 'deploy-convention'),
+      'consolidate: 活跃约定未被误归档')
+
+    // forget：软归档 + 硬删除
+    const soft = await memory.forgetAsync('fact-unknown-key', 'global')
+    ok(soft.deleted >= 1 && soft.archivedIds.length >= 1, 'forget: 软归档返回 archivedIds', soft)
+    eq(await memory.recallAsync('fact-unknown-key'), null, 'forget: 软归档后 active 不再返回')
+    ok(memory.listMemories({ scope: 'global', status: 'archived' }).some((row) => row.key === 'fact-unknown-key'),
+      'forget: 软归档仍可在 archived 中查到')
+    await memory.rememberAsync('hard-key', '硬删除目标', 'global', { kind: 'fact' })
+    const hard = await memory.forgetAsync('hard-key', 'global', { hard: true })
+    ok(hard.deleted >= 1 && hard.archivedIds.length === 0, 'forget: 硬删除返回 deleted 且无 archivedIds', hard)
+    ok(!memory.listMemories({ scope: 'global', status: null }).some((row) => row.key === 'hard-key'),
+      'forget: 硬删除后所有状态都查不到')
+
+    // statusAsync：毫秒级返回（第二次复用 worker）
+    const statusStarted = Date.now()
+    const statusAsync = await memory.statusAsync()
+    const statusMs = Date.now() - statusStarted
+    const warmStarted = Date.now()
+    await memory.statusAsync()
+    const warmMs = Date.now() - warmStarted
+    eq(statusAsync.storageEngine, 'sqlite-fts5+dshvec', 'statusAsync: storageEngine')
+    ok(statusAsync.files > 0 && statusAsync.chunks > 0, 'statusAsync: 文件/分块统计',
+      { files: statusAsync.files, chunks: statusAsync.chunks })
+    ok(statusAsync.vectorStats.count > 0, 'statusAsync: 工作区向量统计')
+    ok(statusAsync.memoryVectorStats.count > 0, 'statusAsync: 记忆向量统计')
+    ok(statusAsync.dbBytes > 0, 'statusAsync: dbBytes')
+    ok(statusAsync.byKind.procedural >= 1, 'statusAsync: byKind 含 procedural')
+    ok(warmMs < 1000, 'statusAsync: 热调用毫秒级返回（<1000ms）', { warmMs, firstMs: statusMs })
+    console.log('  info statusAsync first=' + statusMs + 'ms warm=' + warmMs + 'ms')
+
+    // embedding 失败：全有或全无回滚
+    const rollbackWs = path.join(root, 'rollback-ws')
+    fs.mkdirSync(rollbackWs, { recursive: true })
+    const stableFile = path.join(rollbackWs, 'stable.md')
+    fs.writeFileSync(stableFile, '# 回滚\n\noriginal rollback content marker\n', 'utf8')
+    const rollbackData = path.join(root, 'rollback-data')
+    const goodMem = new DshMemory({ dataDir: rollbackData, project: 'rollback', embedProvider: new FakeEmbed() })
+    try {
+      await goodMem.indexWorkspace(rollbackWs, { budgetMs: 30000 })
+    } finally {
+      goodMem.close()
+    }
+    await sleep(200)
+
+    fs.writeFileSync(stableFile, '# 回滚\n\nchanged rollback content marker\n', 'utf8')
+    const badMem = new DshMemory({ dataDir: rollbackData, project: 'rollback', embedProvider: new FailingEmbed() })
+    try {
+      const failed = await badMem.indexFile(stableFile, 'stable.md', rollbackWs, { force: true })
+      ok(typeof failed.failed === 'string' && failed.rolledBack > 0,
+        'rollback: embedding 失败时整体回滚未提交', failed)
+      const oldHits = await badMem.searchDetailed('original rollback content', 5, { mode: 'bm25', domain: 'workspace' })
+      ok(oldHits.hits.some((hit) => hit.meta.text.includes('original rollback')),
+        'rollback: 旧快照仍可检索', oldHits.hits.map((hit) => hit.meta.text))
+      const newHits = await badMem.searchDetailed('changed rollback content', 5, { mode: 'bm25', domain: 'workspace' })
+      ok(!newHits.hits.some((hit) => hit.meta.text.includes('changed rollback')),
+        'rollback: 失败的新内容没有落库')
+    } finally {
+      badMem.close()
+    }
+    await sleep(200)
+
+    // session-start hook：有记忆时当前目录 scope 优先于 global
+    const hookCwd = path.join(root, 'proj-x')
+    fs.mkdirSync(hookCwd, { recursive: true })
+    const hookEnv = { DSH_MEMORY_DIR: dataDir, DSH_HOME: tempHome, DSH_NO_ENV_FALLBACK: '1' }
+    const hookText = loadSessionMemoryContext({ cwd: hookCwd, env: hookEnv, tokenBudget: 400 })
+    ok(typeof hookText === 'string' && hookText.includes('[dsh-memory 工作记忆]'), 'hook: 有记忆时注入工作记忆')
+    ok(hookText.includes('deploy-convention'), 'hook: 注入 global 的置顶/约定记忆', hookText)
+    ok(hookText.includes('proc-1'), 'hook: 注入当前目录 scope 的流程记忆')
+    ok(hookText.indexOf('proc-1') < hookText.indexOf('deploy-convention'),
+      'hook: 当前目录 scope 排在 global 之前', hookText)
+    const sessionText = buildSessionContext({ cwd: hookCwd, env: hookEnv })
+    ok(typeof sessionText === 'string' && sessionText.includes('[dsh-memory 工作记忆]'),
+      'hook: buildSessionContext 在非 .NET 目录也附上工作记忆')
+
+    const emptyMemoryDir = path.join(root, 'empty-memory')
+    eq(loadSessionMemoryContext({ cwd: hookCwd, env: { ...hookEnv, DSH_MEMORY_DIR: emptyMemoryDir } }), null,
+      'hook: 无库时静默返回 null')
+    eq(buildSessionContext({ cwd: hookCwd, env: { ...hookEnv, DSH_MEMORY_DIR: emptyMemoryDir } }), null,
+      'hook: 无库且非 .NET 仓库时保持静默')
+    const tight = loadSessionMemoryContext({ cwd: hookCwd, env: hookEnv, tokenBudget: 100 })
+    ok(tight == null || estimateTokens(tight) <= 100, 'hook: tokenBudget 是严格上界',
+      tight == null ? null : estimateTokens(tight))
+  } finally {
+    try { bigramMemory?.close() } catch { /* ignore */ }
+    try { memory.close() } catch { /* ignore */ }
+    await sleep(300)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 8. session-start-hook.mjs（scope 优先级 / 无库静默）在组 7 内已覆盖主要契约，
+//    这里单独再验证一次“纯 hook 进程”的行为，避免与 DshMemory 实例共享状态。
+// ---------------------------------------------------------------------------
+async function testSessionHook() {
+  const root = path.join(tempRoot, 'hook')
+  const dataDir = path.join(root, 'data')
+  const memory = new DshMemory({
+    dataDir,
+    project: 'hook',
+    embedProvider: new EmbedProvider({ apiKey: null, cacheDir: path.join(root, 'cache') }),
+  })
+  try {
+    memory.remember('global-convention', '全局约定：提交前必须跑检查脚本', 'global', { kind: 'convention', pinned: true })
+    memory.remember('scope-procedure', '当前目录流程：先读文档再改代码', 'proj-y', { kind: 'procedural', pinned: true })
+    memory.remember('plain-fact', '普通事实不应进入 SessionStart 注入', 'global', { kind: 'fact' })
+    memory.remember('scope-fact', '当前目录普通事实也不注入', 'proj-y', { kind: 'fact' })
+  } finally {
+    memory.close()
+  }
+  await sleep(100)
+  const cwd = path.join(root, 'proj-y')
+  fs.mkdirSync(cwd, { recursive: true })
+  const env = { DSH_MEMORY_DIR: dataDir, DSH_HOME: path.join(root, 'home'), DSH_NO_ENV_FALLBACK: '1' }
+  const text = loadSessionMemoryContext({ cwd, env, tokenBudget: 400 })
+  ok(typeof text === 'string' && text.includes('[dsh-memory 工作记忆]'), 'hook: 独立进程场景注入工作记忆')
+  ok(text.includes('scope-procedure') && text.includes('global-convention'), 'hook: 当前 scope 与 global 都注入')
+  ok(text.indexOf('scope-procedure') < text.indexOf('global-convention'), 'hook: 当前 scope 排在 global 前')
+  ok(!text.includes('plain-fact') && !text.includes('scope-fact'), 'hook: 普通 fact 不占用 SessionStart 预算')
+  eq(loadSessionMemoryContext({ cwd, env: { ...env, DSH_MEMORY_DIR: path.join(root, 'missing') } }), null,
+    'hook: 库文件不存在时静默 null')
+}
+
+/**
+ * 真实拉起 MCP stdio server（临时 DSH_MEMORY_DIR + DSH_TOOL_PROFILE=memory），
+ * 逐个实调 9 个 memory_* 工具。这是"契约"而不是"单元测试"：走的是生产启动路径。
+ */
+async function testMcpContract() {
+  const sdk = path.join(repoRoot, 'mcp', 'node_modules', '@modelcontextprotocol', 'sdk', 'package.json')
+  if (!fs.existsSync(sdk)) {
+    throw new Error('MCP SDK is not installed under mcp/node_modules; run `npm --prefix mcp ci --omit=dev` first')
+  }
+  const root = path.join(tempRoot, 'mcp-contract')
+  const dataDir = path.join(root, 'data')
+  const home = path.join(root, 'home')
+  const workspace = path.join(root, 'ws')
+  fs.mkdirSync(home, { recursive: true })
+  fs.mkdirSync(workspace, { recursive: true })
+  fs.writeFileSync(path.join(workspace, 'mcp.md'), '# MCP 索引\n\nmx-marker 索引命中目标\n', 'utf8')
+
+  const mcp = startMcp({
+    ...process.env,
+    DSH_MEMORY_DIR: dataDir,
+    DSH_HOME: home,
+    DSH_NO_ENV_FALLBACK: '1',
+    DSH_TOOL_PROFILE: 'memory',
+  })
+  try {
+    const initialize = await mcp.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-memory-v2', version: '1.0.0' },
+    })
+    ok(Boolean(initialize?.serverInfo), 'mcp: initialize 成功', initialize?.serverInfo)
+    mcp.notify('notifications/initialized', {})
+
+    const toolList = await mcp.request('tools/list', {})
+    const names = (toolList?.tools || []).map((tool) => tool.name)
+    const memoryNames = names.filter((name) => name.startsWith('memory_')).sort()
+    eq(memoryNames.join(','), [
+      'memory_consolidate', 'memory_context', 'memory_forget', 'memory_index', 'memory_list',
+      'memory_recall', 'memory_save', 'memory_search', 'memory_status',
+    ].join(','), 'mcp: tools/list 恰好列出 9 个 memory_* 工具')
+
+    const calls = {}
+    calls.memory_index = await mcp.callTool('memory_index', { path: workspace, budgetMs: 30000 })
+    ok(calls.memory_index.value.indexed >= 1 && calls.memory_index.value.stoppedBy === 'done',
+      'mcp: memory_index 实调（index-process 子进程）', calls.memory_index.value)
+    calls.memory_search = await mcp.callTool('memory_search', { query: 'mx-marker', domain: 'workspace', mode: 'bm25' })
+    ok(calls.memory_search.value.hits.some((hit) => norm(hit.file) === 'mcp.md'),
+      'mcp: memory_search 实调命中索引结果', calls.memory_search.value.hits.map((hit) => hit.file))
+    calls.memory_save = await mcp.callTool('memory_save', {
+      key: 'mcp-key', value: 'MCP 冒烟记忆：发布前检查', scope: 'global', kind: 'convention', tags: 'mcp',
+    })
+    eq(calls.memory_save.value.saved, true, 'mcp: memory_save 实调成功', calls.memory_save.value)
+    calls.memory_recall = await mcp.callTool('memory_recall', { key: 'mcp-key', scope: 'global' })
+    eq(calls.memory_recall.value.found, true, 'mcp: memory_recall 实调命中')
+    calls.memory_status = await mcp.callTool('memory_status', {})
+    eq(calls.memory_status.value.storageEngine, 'sqlite-fts5+dshvec', 'mcp: memory_status 实调')
+    calls.memory_list = await mcp.callTool('memory_list', { scope: 'global' })
+    ok(calls.memory_list.value.count >= 1, 'mcp: memory_list 实调列出记忆', calls.memory_list.value.count)
+    calls.memory_context = await mcp.callTool('memory_context', { scope: 'global', tokenBudget: 300 })
+    ok(calls.memory_context.value.items.length >= 1 && calls.memory_context.value.text.includes('mcp-key'),
+      'mcp: memory_context 实调装配工作记忆', calls.memory_context.value)
+    calls.memory_consolidate = await mcp.callTool('memory_consolidate', { scope: 'global', dryRun: true })
+    eq(calls.memory_consolidate.value.dryRun, true, 'mcp: memory_consolidate 实调（dryRun）')
+    calls.memory_forget = await mcp.callTool('memory_forget', { key: 'mcp-key', scope: 'global' })
+    eq(calls.memory_forget.value.forgotten, true, 'mcp: memory_forget 实调软归档')
+    eq(Object.keys(calls).length, 9, 'mcp: 9 个 memory_* 工具全部实调一次')
+    ok(Object.values(calls).every((call) => call.isError === false), 'mcp: 全部 9 次调用 isError=false')
+  } finally {
+    try { mcp.child.kill() } catch { /* ignore */ }
+    await Promise.race([once(mcp.child, 'exit'), sleep(5000)]).catch(() => {})
+    await sleep(300)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 9. DSH 插件 / MCP 9 工具契约
+// ---------------------------------------------------------------------------
+async function testToolContract() {
+  // 9a toolface 基线：6 个旧工具参数 0 缺失
+  const baseline = JSON.parse(fs.readFileSync(path.join(repoRoot, 'lib', 'toolface-baseline.json'), 'utf8'))
+  const legacyTools = ['memory_index', 'memory_search', 'memory_save', 'memory_recall', 'memory_forget', 'memory_status']
+  let missingTotal = 0
+  for (const name of legacyTools) {
+    const required = Array.isArray(baseline.tools?.[name]) ? baseline.tools[name] : []
+    const current = new Set(Object.keys(dshParameters(name)))
+    const missing = required.filter((param) => !current.has(param))
+    missingTotal += missing.length
+    eq(missing.length, 0, 'baseline: ' + name + ' 的 ' + required.length + ' 个历史参数 0 缺失', missing)
+    ok(required.length > 0 || name === 'memory_status', 'baseline: ' + name + ' 有可核对的能力基线', required)
+  }
+  eq(missingTotal, 0, 'baseline: 6 个旧工具合计 0 个缺失参数')
+
+  // 9b 插件 render()：9 个工具在空/边界对象上不崩溃
+  const stubDir = path.join(tempRoot, 'plugin-stub')
+  fs.mkdirSync(stubDir, { recursive: true })
+  const stubFile = path.join(stubDir, 'dsh-tools.mjs')
+  fs.writeFileSync(stubFile, 'export function defineTool(definition) { return definition }\n', 'utf8')
+  const loaderFile = path.join(stubDir, 'loader.mjs')
+  fs.writeFileSync(loaderFile,
+    'const stub = ' + JSON.stringify(pathToFileURL(stubFile).href) + ';\n' +
+    "export async function resolve(specifier, context, next) {\n" +
+    "  if (specifier === '@deepseek-ai/dsh-tools') return { url: stub, shortCircuit: true };\n" +
+    '  return next(specifier, context);\n' +
+    '}\n', 'utf8')
+  register(pathToFileURL(loaderFile).href)
+  const plugin = await import(pathToFileURL(path.join(repoRoot, 'plugins', 'dsh-memory', 'index.js')).href
+    + '?contract-test=' + Date.now())
+  const captured = []
+  plugin.apply({
+    effect: (fn) => { fn(); return () => {} },
+    tools: { register: (tool) => { captured.push(tool); return () => {} } },
+    systemPrompt: { section: () => () => {} },
+  })
+  eq(captured.length, 9, 'plugin: apply 注册 9 个工具')
+  eq(captured.map((tool) => tool.name).sort().join(','), [
+    'memory_consolidate', 'memory_context', 'memory_forget', 'memory_index', 'memory_list',
+    'memory_recall', 'memory_save', 'memory_search', 'memory_status',
+  ].join(','), 'plugin: 9 个工具名完整')
+
+  const emptyShapes = {
+    memory_index: {},
+    memory_search: {},
+    memory_save: {},
+    memory_recall: {},
+    memory_forget: {},
+    memory_status: {},
+    memory_list: {},
+    memory_context: {},
+    memory_consolidate: {},
+  }
+  const edgeShapes = {
+    memory_index: {
+      stoppedBy: 'budget', budgetMs: 0, processedFiles: 0, files: 0, remainingFiles: 0, stoppedIn: 'load',
+      deferredFiles: 2, failedFiles: [{ file: 'x', error: 'y' }], sizeSkippedFiles: [{ file: 'z', bytes: 1 }],
+      embedEndpoint: 'remote (http://127.0.0.1)', indexed: 0, chunks: 0, skipped: 0, deleted: 0, sensitiveSkipped: 0,
+    },
+    memory_search: { hits: [], embed: 'x', mode: 'bm25', requestedMode: 'hybrid', fallbackReason: 'x', freshnessNote: 'x' },
+    memory_save: { saved: true, key: 'k', supersededIds: ['a'], potentialConflicts: [{ key: 'c', similarity: 0.9, kind: 'fact', value: '' }] },
+    memory_recall: { found: true, key: 'k', value: 'v', history: [{ updatedAt: 0, value: '' }] },
+    memory_forget: { forgotten: true, key: 'k', deleted: 2, hard: true },
+    memory_status: { chunks: 0, files: 0, kvEntries: 0, embed: 'x', embedEndpoint: null, byKind: {}, vectorStats: null },
+    memory_list: { count: 1, memories: [{ key: 'k', value: '', pinned: true, expired: true, importance: 0, confidence: 0 }] },
+    memory_context: { items: [{}], tokenBudget: 150, usedTokens: 0, omittedCount: 0, text: 'x' },
+    memory_consolidate: {
+      dryRun: false, scanned: 0, archived: 1, expiredToArchive: [], duplicatesToMerge: [],
+      staleToArchive: [], applied: [],
+    },
+  }
+  const specialShapes = {
+    memory_search: [
+      { hits: [{ sourceType: 'memory', memory: {}, value: '' }] },
+      { hits: [{ sourceType: 'workspace', meta: {}, text: '' }] },
+    ],
+    memory_save: [{ saved: false, key: 'k', error: 'nope' }, { unknown: true }],
+    memory_recall: [{ found: false, key: 'k' }],
+    memory_forget: [{ forgotten: false, key: 'k' }, { unknown: true }],
+    memory_consolidate: [{ dryRun: true, scanned: 0, archived: 0, expiredToArchive: [], duplicatesToMerge: [], staleToArchive: [] }],
+  }
+  for (const tool of captured) {
+    const render = tool.output?.render
+    eq(typeof render, 'function', 'plugin: ' + tool.name + ' 提供 render()')
+    const cases = [emptyShapes[tool.name], edgeShapes[tool.name], ...(specialShapes[tool.name] || [])]
+    let crashed = null
+    const rendered = []
+    for (const value of cases) {
+      try {
+        const output = render({}, value)
+        rendered.push(output)
+      } catch (error) {
+        crashed = String(error?.stack || error)
+        break
+      }
+    }
+    ok(crashed === null, 'plugin: ' + tool.name + ' render() 在 ' + cases.length + ' 个空/边界对象上不崩溃', crashed)
+    ok(rendered.length === cases.length
+      && rendered.every((output) => Array.isArray(output) && output.length > 0
+        && typeof output[0]?.text === 'string'),
+    'plugin: ' + tool.name + ' render() 始终返回非空 text 输出')
+  }
+
+  // 9c MCP：真实拉起 stdio server，实调 9 个 memory_* 工具
+  await testMcpContract()
+}
+
+/** MCP stdio 客户端（与生产路径一致：node mcp/server.mjs + DSH_TOOL_PROFILE=memory）。 */
+function startMcp(env) {
+  const serverPath = path.join(repoRoot, 'mcp', 'server.mjs')
+  const child = spawn(process.execPath, [serverPath], {
+    cwd: repoRoot,
+    env,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  let buffer = ''
+  let stderr = ''
+  let sequence = 0
+  const pending = new Map()
+  child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8') })
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk.toString('utf8')
+    for (;;) {
+      const index = buffer.indexOf('\n')
+      if (index < 0) break
+      const line = buffer.slice(0, index).replace(/\r$/, '')
+      buffer = buffer.slice(index + 1)
+      if (!line.trim()) continue
+      let message
+      try { message = JSON.parse(line) } catch { continue }
+      if (message.id == null) continue
+      const request = pending.get(message.id)
+      if (!request) continue
+      pending.delete(message.id)
+      clearTimeout(request.timer)
+      if (message.error) request.reject(new Error(JSON.stringify(message.error)))
+      else request.resolve(message.result)
+    }
+  })
+  const request = (method, params) => new Promise((resolve, reject) => {
+    const id = ++sequence
+    const timer = setTimeout(() => {
+      pending.delete(id)
+      reject(new Error('MCP timeout: ' + method + '\nstderr tail:\n' + stderr.slice(-3000)))
+    }, 60000)
+    pending.set(id, { resolve, reject, timer })
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+  })
+  const notify = (method, params) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n')
+  }
+  const callTool = async (name, args) => {
+    const result = await request('tools/call', { name, arguments: args })
+    const text = result?.content?.[0]?.text
+    let value = null
+    try { value = text ? JSON.parse(text) : null } catch { value = text }
+    return { value, isError: result?.isError === true, raw: result }
+  }
+  return { child, request, notify, callTool, stderr: () => stderr }
+}
+
+// ---------------------------------------------------------------------------
+// runner
+// ---------------------------------------------------------------------------
+try {
+  await group('1. Rust CompactVectorStore（f32 & SQ8）', testCompactStore)
+  await group('2. tokenizer.mjs（代码/CJK/FTS5 防注入）', testTokenizer)
+  await group('3. chunker.mjs（结构切块与行号）', testChunker)
+  await group('4. embed-provider.mjs（mock HTTP / 非对称 / 缓存）', testEmbedProvider)
+  await group('5. storage-v2.mjs（WAL/FTS5/增量/认知记忆）', testStorageV2)
+  await group('6. ranker.mjs（RRF/衰减/MMR）', testRanker)
+  await group('7. DshMemory 端到端', testDshMemory)
+  await group('8. session-start-hook.mjs', testSessionHook)
+  await group('9. DSH 插件与 MCP 工具契约', testToolContract)
+} finally {
+  console.log('\n================ TEST SUMMARY ================')
+  for (const entry of groups) {
+    const passed = entry.checks - entry.failures.length
+    console.log((entry.failures.length === 0 ? 'PASS ' : 'FAIL ')
+      + entry.name + '  ' + passed + '/' + entry.checks)
+    for (const failure of entry.failures) console.log('     - ' + failure)
+  }
+  console.log('TOTAL: ' + (checks - failures) + '/' + checks + ' checks passed, ' + failures + ' failure(s)')
+  console.log(failures === 0 ? 'MEMORY TEST PASSED' : 'MEMORY TEST FAILED')
+  try {
+    if (path.dirname(path.resolve(tempRoot)) !== path.resolve(os.tmpdir())) {
+      throw new Error('Unexpected temp cleanup path: ' + tempRoot)
+    }
+    await rmWithRetry(tempRoot)
+  } catch (error) {
+    console.error('cleanup failed:', error.message)
+    process.exitCode = 1
+  }
+  if (failures > 0) process.exitCode = 1
+}
+

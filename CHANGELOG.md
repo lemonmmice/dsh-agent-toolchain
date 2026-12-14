@@ -10,6 +10,16 @@ Compatibility: see [docs/compatibility.md](./docs/compatibility.md).
 
 ### Added
 
+- **`dsh-memory` v1.0: structured index and cognitive memory** — SQLite WAL + FTS5 for
+  files/chunks/memories/audit, plus a Rust `CompactVectorStore` (`.dshvec`, f32 or SQ8, CRC32 and
+  atomic publish). Indexing is two-level incremental (mtime/config, then content sha256), deleted
+  files are swept in the same vector batch, and sensitive files are skipped fail-closed. Retrieval
+  is hybrid (dense + BM25 via RRF) with cognitive activation and MMR per-file capping; every hit
+  carries `sourceType`, line ranges, symbol/heading metadata and an explainable `scoreBreakdown`.
+  Memories gain five kinds, a supersede chain, an audit trail, write-time conflict warnings,
+  `memory_list` / `memory_context` / `memory_consolidate`, strict-token-budget working-memory
+  assembly and a read-only SessionStart injection. The embedding provider now supports
+  OpenAI-compatible endpoints besides MiniMax, keeping `db` / `query` asymmetry in its cache.
 - **Transparent interception in `dsh-api-visualizer`** — for desktop clients that ignore every proxy
   setting. `capture_intercept` points chosen domains at a loopback address through a marked block in
   the system hosts file, terminates TLS there with the plugin's local CA and forwards to the addresses
@@ -52,6 +62,9 @@ Compatibility: see [docs/compatibility.md](./docs/compatibility.md).
 
 ### Changed
 
+- **`dsh-memory` storage layout changed** — data now lives in `memory-v2.sqlite` and
+  `vectors/*.dshvec`; the old `kv.jsonl` / `kv.sqlite` is imported read-only once (the source files
+  are never modified), and the old JSONL vector store is no longer written.
 - **Sort view and table view show every field** — the `dsh-api-visualizer` sort view and the
   `dsh-postman` table view list every field of the row objects in the API's field order, instead of a
   name column plus at most four rate-like columns. The rank and name columns stay frozen while the

@@ -1,24 +1,99 @@
-import { KvMemory } from './kv.mjs'
+// 写进程：所有认知记忆的写入都收敛到这里（SQLite BEGIN IMMEDIATE 会阻塞，
+// 放在子进程里不拖住宿主事件循环）。
+//
+// 这里只做三件事：save（含写时冲突检测）、forget（软/硬）、consolidate。
+// 读路径在 read-worker.mjs，索引路径在 index-process.mjs。
+import { MemoryStorageV2 } from "./storage-v2.mjs";
+import { detectMemoryConflicts, decorateMemory, consolidateMemories, memoryValueText } from "./memory.mjs";
 
-const store = new KvMemory(process.argv[2])
-process.on('disconnect', () => { store.close(); process.exit(0) })
-process.on('message', async message => {
-  const deadline = Date.now() + 2000
+const [dataDir, project = "default", quantized = "0"] = process.argv.slice(2);
+const storage = new MemoryStorageV2({
+  dataDir,
+  project,
+  quantized: quantized === "1",
+});
+
+function close() {
+  try { storage.close(); } catch { /* 已关闭 */ }
+}
+
+process.on("disconnect", () => {
+  close();
+  process.exit(0);
+});
+
+process.on("message", async (message) => {
+  // FILE_TRANSACTION_BUSY 的重试窗口：2 秒。只有"确定没写进去"（writesApplied=false）
+  // 才重试，绝不对可能已提交的写入做盲目重放。
+  const deadline = Date.now() + 2000;
   for (;;) {
     try {
-      let value
-      if (message.action === 'save') value = store.save(message.key, message.value, message.scope, message.metadata)
-      else if (message.action === 'forget') value = store.forget(message.key, message.scope)
-      else throw new Error('Unknown KV write operation')
-      process.send?.({ id: message.id, value })
-      return
-    } catch (error) {
-      if (error.code === 'FILE_TRANSACTION_BUSY' && error.writesApplied === false && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 10))
-        continue
+      let value;
+      if (message.action === "save") {
+        const metadata = message.metadata || {};
+        const scope = message.scope || "global";
+        // 对象型 value 先按 JSON 文本归一化，供冲突检测与存储共用同一份内容。
+        const valueText = memoryValueText(message.value);
+        const conflicts = detectMemoryConflicts(storage, {
+          scope,
+          key: message.key,
+          value: valueText,
+          reason: metadata.reason,
+          denseVector: message.denseVector,
+        });
+        const saved = storage.saveMemory({
+          scope,
+          key: message.key,
+          value: valueText,
+          kind: metadata.kind,
+          reason: metadata.reason,
+          tags: metadata.tags,
+          importance: metadata.importance,
+          confidence: metadata.confidence,
+          pinned: metadata.pinned,
+          expiresAt: metadata.expiresAtMs,
+          source: metadata.source,
+          supersedesId: metadata.supersedesId,
+          denseVector: message.denseVector,
+        });
+        value = {
+          ...decorateMemory(saved),
+          potentialConflicts: conflicts,
+          supersededIds: Array.isArray(saved.supersededIds) ? saved.supersededIds : [],
+        };
+      } else if (message.action === "forget") {
+        value = storage.forgetMemory(message.key, message.scope || "global", {
+          hard: message.hard === true,
+        });
+      } else if (message.action === "consolidate") {
+        value = consolidateMemories(storage, {
+          scope: message.scope,
+          dryRun: message.dryRun !== false,
+          pruneExpiredDays: message.pruneExpiredDays,
+          duplicateThreshold: message.duplicateThreshold,
+        });
+      } else {
+        throw new Error("Unknown memory write operation");
       }
-      process.send?.({ id: message.id, error: { message: error.message, code: error.code, retryable: error.retryable, retryAfterMs: error.retryAfterMs, writesApplied: error.writesApplied, incomplete: error.incomplete } })
-      return
+      process.send?.({ id: message.id, value });
+      return;
+    } catch (error) {
+      if (error.code === "FILE_TRANSACTION_BUSY" && error.writesApplied === false && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        continue;
+      }
+      process.send?.({
+        id: message.id,
+        error: {
+          message: error.message,
+          code: error.code,
+          retryable: error.retryable,
+          retryAfterMs: error.retryAfterMs,
+          writesApplied: error.writesApplied,
+          incomplete: error.incomplete,
+        },
+      });
+      return;
     }
   }
-})
+});

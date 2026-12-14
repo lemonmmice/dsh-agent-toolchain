@@ -26,7 +26,7 @@ test hook and is guarded + reversible).
 | dsh-postman | — | Panel package, `@grpc/grpc-js` for gRPC helper |
 | dsh-perf | procdump + DumpStack (external tools) | Shares `DSH_UI_PROC_NAME` with ui-drive |
 | dsh-hang-inspector | hang-loop.ps1 + DumpStack (external tools) | Shares evidence dir conventions with ui-drive |
-| dsh-memory | MiniMax `embo-01` embeddings (optional) | Falls back to local bigram search without a key |
+| dsh-memory | MiniMax `embo-01` or OpenAI-compatible embeddings (optional) | Falls back to local bigram / BM25 search without a key |
 | dsh-win-terminal-inspector | Git Bash (optional path rewrite) | Windows-only |
 
 ## MCP server (0.2.0)

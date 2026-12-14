@@ -15,6 +15,8 @@
     "build:perf-analysis": "node scripts/build-perf-analysis.mjs",
     "build:memory-store": "node scripts/build-memory-store.mjs",
     "bench:memory-store": "node scripts/bench-memory-store.mjs",
+    "test:memory": "node scripts/test-memory-v2.mjs",
+    "eval:memory": "node scripts/eval-memory.mjs",
     "build:capture-store": "node scripts/build-capture-store.mjs",
     "bench:capture-store": "node scripts/bench-capture-store.mjs",
     "build:terminal-inspector": "node scripts/build-terminal-inspector.mjs",
