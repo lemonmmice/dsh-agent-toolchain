@@ -13,7 +13,7 @@
 
 [![dsh-memory 跨会话演示。第一个进程保存超时根因和证据，第二个进程按项目找回事实与经验。](./plugins/dsh-memory/demo.gif)](./plugins/dsh-memory/README.md)
 
-[复跑这段演示](./scripts/demo-memory.mjs) · 两个独立进程共用临时 SQLite 数据库，全程使用本地检索。
+**更多动图**　[从搜索结果定位代码](./plugins/dsh-memory/README.md#search-demo) · [跟踪规则变更与归档](./plugins/dsh-memory/README.md#history-demo) · [复跑全部示例](./scripts/demo-memory.mjs)
 
 适合谁看：
 

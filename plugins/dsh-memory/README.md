@@ -4,9 +4,41 @@
 
 [Download Windows x64](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz) · [SHA-256](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz.sha256) · [中文快速上手](#中文快速上手) · [Architecture](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-architecture.md)
 
-![One process saves an IPC bug and a lesson. A fresh process retrieves both with the original evidence.](https://raw.githubusercontent.com/lemonmmice/dsh-agent-toolchain/main/plugins/dsh-memory/demo.gif)
+**Watch the demos** · [01 Debug](#debug-demo) · [02 Search](#search-demo) · [03 History](#history-demo) · [Run the examples](#replay)
 
-**Two processes, one local database.** This animation illustrates [a runnable example](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/scripts/demo-memory.mjs) with synthetic data. After building the native module, run `node scripts/demo-memory.mjs` from the repository root. The second process receives only the temporary store path and uses the same project scope.
+<a id="debug-demo"></a>
+
+### 01 · Why did the write time out? / 跨会话排障
+
+The caller expected `42` and received `record-7`. Watch the agent save the cause and lesson, then recover both in a new process.
+
+![A payload replaces the request ID. A new process retrieves the verified cause, evidence and reusable lesson from SQLite.](https://raw.githubusercontent.com/lemonmmice/dsh-agent-toolchain/main/plugins/dsh-memory/demo.gif)
+
+<a id="search-demo"></a>
+
+<details>
+<summary><strong>02 · Search code and memory together / 从关键词找到源码和排障记录</strong></summary>
+
+Search for `payload` without knowing the memory key. You get lines 1–3 of `envelope.js` and the saved fact. After reindexing the edited file, only the fact matches the old term. Search for `requestId` to find the new code.
+
+![The same query finds a file and a saved fact. Reindexing replaces stale code while preserving the fact.](https://raw.githubusercontent.com/lemonmmice/dsh-agent-toolchain/main/plugins/dsh-memory/search.gif)
+
+</details>
+
+<a id="history-demo"></a>
+
+<details>
+<summary><strong>03 · Which rule is current? / 规则更新、追溯与归档</strong></summary>
+
+Two projects share the key `retry.limit`. Change the demo rule from three retries to one, inspect its previous version, then archive it. The sandbox project still allows five retries.
+
+![Version history shows the superseded rule. Soft archiving in demo leaves the same key in sandbox intact.](https://raw.githubusercontent.com/lemonmmice/dsh-agent-toolchain/main/plugins/dsh-memory/history.gif)
+
+</details>
+
+<a id="replay"></a>
+
+**Replay all three** · These animations illustrate [a runnable example](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/scripts/demo-memory.mjs) with synthetic data. After building the native module, run `node scripts/demo-memory.mjs` from the repository root. Four separate processes share a temporary SQLite database. The script checks each result and removes the demo store on exit.
 
 ## Standalone install (Windows x64)
 
