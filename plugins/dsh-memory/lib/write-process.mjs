@@ -46,7 +46,9 @@ process.on("message", async (message) => {
           key: message.key,
           value: valueText,
           kind: metadata.kind,
+          memoryClass: metadata.memoryClass,
           reason: metadata.reason,
+          evidence: metadata.evidence,
           tags: metadata.tags,
           importance: metadata.importance,
           confidence: metadata.confidence,
@@ -65,6 +67,11 @@ process.on("message", async (message) => {
         value = storage.forgetMemory(message.key, message.scope || "global", {
           hard: message.hard === true,
         });
+      } else if (message.action === "completeSemanticEmbedding") {
+        value = storage.completeSemanticEmbedding(message.id, message.denseVector);
+      } else if (message.action === "failSemanticEmbedding") {
+        storage.failSemanticEmbedding(message.id, message.error, Date.now(), message.blocked === true);
+        value = { recorded: true };
       } else if (message.action === "consolidate") {
         value = consolidateMemories(storage, {
           scope: message.scope,
@@ -75,7 +82,7 @@ process.on("message", async (message) => {
       } else {
         throw new Error("Unknown memory write operation");
       }
-      process.send?.({ id: message.id, value });
+      process.send?.({ _serviceRequestId: message._serviceRequestId, value });
       return;
     } catch (error) {
       if (error.code === "FILE_TRANSACTION_BUSY" && error.writesApplied === false && Date.now() < deadline) {
@@ -83,7 +90,7 @@ process.on("message", async (message) => {
         continue;
       }
       process.send?.({
-        id: message.id,
+        _serviceRequestId: message._serviceRequestId,
         error: {
           message: error.message,
           code: error.code,

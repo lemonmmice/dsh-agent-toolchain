@@ -42,10 +42,10 @@ process.on("message", async (message) => {
       configuration = identity;
     }
     const result = await memory.indexWorkspace(message.path, message.options || {});
-    process.send?.({ id: message.id, value: result });
+    process.send?.({ _serviceRequestId: message._serviceRequestId, value: result });
   } catch (error) {
     process.send?.({
-      id: message.id,
+      _serviceRequestId: message._serviceRequestId,
       error: { message: error.message, code: error.code, incomplete: true },
     });
   }

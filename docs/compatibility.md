@@ -57,7 +57,7 @@ Not re-verified as a whole since 0.2.0. What changed against the rows above:
 
 Not verified as a whole. What changed against 0.3.0:
 
-- 68 tools are registered; the new ones are `capture_rules`, `capture_intercept`, `capture_netsim`
+- 72 tools are registered; the new ones are `capture_rules`, `capture_intercept`, `capture_netsim`, `memory_vectorize_pending`
   and `http_collection`.
 - `capture_intercept` is Windows-only. On the MCP face, `capture_intercept`, `capture_rules`,
   `capture_netsim` and the `capture_start` / `capture_status` / `capture_stop` controls forward to

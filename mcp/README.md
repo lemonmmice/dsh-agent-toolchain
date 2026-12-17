@@ -59,7 +59,7 @@ The MCP transport and the evidence spine are cross-platform, but the tool set is
 | Tools | Scope |
 | --- | --- |
 | `http_request`, `http_collection`, memory KV save/recall/forget | cross-platform (Node stdlib / HTTP only) |
-| `memory_index`, `memory_search`, `memory_status` | require the memory-store Node-API module built for the current platform/architecture; Windows x64 validated |
+| `memory_index`, `memory_search`, `memory_status`, `memory_vectorize_pending` | require the memory-store Node-API module built for the current platform/architecture; standalone dsh-memory release targets Windows x64 |
 | `capture_query` / `capture_append` (and the internal evidence/verify engine's API checks) | require the capture-store Node-API module built for the current platform/architecture; Windows x64 validated, Linux/macOS builds supported by the build script but not yet validated |
 | `capture_start` / `capture_status` / `capture_stop` / `capture_rules` / `capture_netsim` | standalone installation starts a shared loopback companion on demand; legacy DSH mode forwards to `127.0.0.1:3080`. Both reuse the same engines and routes |
 | `capture_intercept` | **Windows only** — edits the system hosts file and registers a SYSTEM scheduled task; works with either the standalone companion or DSH |
@@ -133,7 +133,9 @@ Same `DSH_*` variables as the plugins:
 | `DSH_BUILD_PLATFORM` | build_run | override the auto-resolved platform (`x86` / `Any CPU` / …) |
 | `DSH_BUILD_MSBUILD` | build_run | explicit MSBuild path (auto-detect otherwise) |
 | `DSH_MEMORY_DIR` | memory tools | data dir (default `~/.dsh/memory`) |
-| `MINIMAX_CN_API_KEY` | memory_search | MiniMax embeddings (falls back to local bigram search) |
+| `DSH_MEMORY_EMBED_PROVIDER` | memory_index / memory_search | Optional workspace embedding provider (`minimax` / `openai-compatible`); default local bigram/BM25 |
+| `DSH_MEMORY_SEMANTIC_EMBED_PROVIDER` | memory_search / memory_vectorize_pending | Optional semantic-memory provider; default local bigram/BM25 |
+| `MINIMAX_CN_API_KEY` | memory embedding | Credential used only when a MiniMax provider is explicitly selected |
 | `DSH_FAILURE_CORPUS_DIR` | internal failure corpus | corpus dir (default `~/.dsh-agent-toolchain/failure-corpus`) |
 | `DSH_API_CAPTURE_STORE` | capture tools | capture store dir (default `~/.dsh/api-capture`, shared with the panel) |
 | `DSH_VERIFY_DIR` | internal verify engine | report dir (default `~/.dsh-agent-toolchain/verify-reports`) |

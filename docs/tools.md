@@ -1,6 +1,6 @@
 # Every tool, at a glance
 
-68 tools, all generated from [`lib/tool-registry.mjs`](../lib/tool-registry.mjs) so the DSH plugin
+72 tools, all generated from [`lib/tool-registry.mjs`](../lib/tool-registry.mjs) so the DSH plugin
 face and the MCP face cannot drift apart. `Read` = the registry marks it read-only (safe to call with
 no permission); `Write` = it can change something — a file, a process, a client window, a running
 capture — and therefore carries the gate described in
@@ -124,9 +124,10 @@ capture — and therefore carries the gate described in
 | `memory_status` | Read | File/chunk/memory counts, kind/status distributions, vector store sizes, **and which embedding backend is in use** — because that decides whether content leaves the machine. |
 | `memory_list` | Read | Lists memories by scope / kind / tag / status without knowing the key, with expiry metadata. |
 | `memory_context` | Read | Assembles pinned/convention/procedural, query-relevant and activation-ranked memories under a strict token budget; over-budget items are omitted, never truncated. |
+| `memory_vectorize_pending` | Write | Embeds already-saved semantic memories; never reads a transcript or creates memories. Remote MiniMax is opt-in, otherwise entries remain searchable through FTS5. |
 | `memory_consolidate` | Write | Previews (default) or applies expiry archival, near-duplicate supersede and stale-debug pruning, recording every applied change in the audit trail. |
 
-Saves accept optional `kind`, `reason`, `ttlDays`, `importance`, `confidence`, `tags`, `pinned` and
+Saves accept optional `memoryClass`, `evidence`, `kind`, `reason`, `ttlDays`, `importance`, `confidence`, `tags`, `pinned` and
 `supersedes`; debug memories default to 14 days of expiry, other kinds never expire. Status reports
 per-kind/per-status and expired counts. Search hits include index time, line ranges and embedding
 identity for newly indexed chunks. Indexing is `all-or-nothing` per file; the returned
@@ -170,7 +171,7 @@ graph looked exactly as dangerous as deleting every evidence pack.
   `http_request` (any method; also open-world), `http_collection` (`run` sends saved requests; also
   open-world), `capture_rules` (changes what the client receives) and `capture_intercept` (edits the
   system hosts file and registers a SYSTEM scheduled task).
-- **Approval** — open-world only: `memory_index` (chunks leave the machine when a remote embedding backend
+- **Approval** — open-world only: `memory_vectorize_pending`, `memory_index` (chunks leave the machine when a remote embedding backend
   is configured), `jev_decide` (remote data when `allowRemoteData=true`), and `dev_docs_search` /
   `dev_docs_read` / `dev_plugin_check` (the query or package lookup leaves the machine).
 

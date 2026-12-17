@@ -68,16 +68,18 @@ export class EmbedProvider {
     this.dimensions = dimensions ?? undefined;
     this._inflight = new Map();
 
-    const requested = String(provider || process.env.DSH_MEMORY_EMBED_PROVIDER || "").trim().toLowerCase();
+    const requested = String(provider || process.env.DSH_MEMORY_EMBED_PROVIDER || "bigram").trim().toLowerCase();
     const wantsOpenAI = requested === "openai" || requested === "openai-compatible";
+    const wantsMiniMax = requested === "minimax";
+    const wantsLocal = requested === "bigram" || requested === "local";
     const explicitKey = apiKey !== undefined;
-    const creds = explicitKey ? {} : readCreds();
+    const creds = explicitKey || wantsLocal ? {} : readCreds();
     const openaiKey = wantsOpenAI
       ? (explicitKey
           ? (apiKey || null)
           : (process.env.DSH_MEMORY_EMBED_API_KEY || process.env.OPENAI_API_KEY || creds.DSH_MEMORY_EMBED_API_KEY || creds.OPENAI_API_KEY || null))
       : null;
-    const minimaxKey = !wantsOpenAI
+    const minimaxKey = wantsMiniMax
       ? (explicitKey
           ? (apiKey || null)
           : (process.env.MINIMAX_CN_API_KEY || creds.MINIMAX_CN_API_KEY || null))
@@ -94,6 +96,9 @@ export class EmbedProvider {
       this.baseURL = String(baseURL || process.env.DSH_MEMORY_EMBED_BASE_URL || DEFAULT_MINIMAX_BASE).replace(/\/+$/, "");
       this.model = String(model || process.env.DSH_MEMORY_EMBED_MODEL || "embo-01");
     } else {
+      if (!wantsLocal && !wantsOpenAI && !wantsMiniMax) {
+        throw new TypeError("DSH_MEMORY_EMBED_PROVIDER must be bigram, minimax or openai-compatible");
+      }
       this.mode = "bigram";
       this.apiKey = null;
       this.baseURL = baseURL ? String(baseURL).replace(/\/+$/, "") : null;
@@ -215,7 +220,7 @@ export class EmbedProvider {
       const why = timedOut
         ? "远程 embedding 超时 " + timeoutMs + "ms"
         : "远程 embedding 失败：" + (status || "网络或响应格式错误");
-      throw new Error(why + "（" + this.baseURL + "）。" +
+      throw new Error(why + "（" + new URL(this.baseURL).origin + "）。" +
         "下一步：① 调大 DSH_MEMORY_EMBED_TIMEOUT_MS 后重试；" +
         "② 或移除 API key 走本地 bigram 降级（不外传、不需网络）。");
     } finally {

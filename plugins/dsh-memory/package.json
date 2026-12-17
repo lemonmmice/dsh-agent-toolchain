@@ -1,8 +1,48 @@
 {
-  "name": "dsh-memory",
-  "description": "DSH 长期记忆增强插件：文档索引 + 语义检索 + 跨会话 KV 记忆（agent 工具）",
-  "version": "0.3.0",
+  "name": "@dsh-agent-toolchain/dsh-memory",
+  "description": "Local-first long-term memory for DSH agents with structured facts, semantic memories, and hybrid workspace search.",
+  "version": "1.0.0",
   "type": "module",
   "main": "index.js",
-  "license": "MIT"
+  "files": [
+    "index.js",
+    "lib",
+    "bin",
+    "LICENSE",
+    "LICENSE-MIT",
+    "README.md",
+    "cordis.patch.yml"
+  ],
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "engines": {
+    "node": ">=24",
+    "dsh": ">=0.3.0-rc.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "(MIT AND Apache-2.0)",
+  "repository": {
+    "url": "https://github.com/lemonmmice/dsh-agent-toolchain.git",
+    "type": "git",
+    "directory": "plugins/dsh-memory"
+  },
+  "homepage": "https://github.com/lemonmmice/dsh-agent-toolchain/tree/main/plugins/dsh-memory",
+  "bugs": {
+    "url": "https://github.com/lemonmmice/dsh-agent-toolchain/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "agent-memory",
+    "sqlite",
+    "fts5",
+    "vector-search"
+  ]
 }

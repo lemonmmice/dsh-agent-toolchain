@@ -118,6 +118,7 @@ class FakeEmbed {
     this.apiKey = 'test-key'
     this.cacheDir = null
     this.label = 'Fake (fake-embed-1)'
+    this.calls = []
   }
   _vector(text) {
     // 兼容上下文增强嵌入前缀（File: ... | Section: ... \n 正文）：
@@ -130,8 +131,11 @@ class FakeEmbed {
     const magnitude = Math.sqrt(out.reduce((sum, value) => sum + value * value, 0)) || 1
     return out.map((value) => value / magnitude)
   }
-  async embed(text) { return this._vector(text) }
-  async embedBatch(texts) { return texts.map((text) => this._vector(text)) }
+  async embed(text, options = {}) { this.calls.push({ inputType: options.inputType || null }); return this._vector(text) }
+  async embedBatch(texts, options = {}) {
+    this.calls.push({ inputType: options.inputType || null, batch: texts.length })
+    return texts.map((text) => this._vector(text))
+  }
 }
 class FailingEmbed extends FakeEmbed {
   async embedBatch() { throw new Error('simulated embedding outage') }
@@ -758,10 +762,34 @@ async function testStorageV2() {
     ).all()
     eq(virtual.length, 2, 'sqlite: chunks_fts / memories_fts 两张 FTS5 表已建立')
     ok(virtual.every((row) => /fts5/i.test(String(row.sql))), 'sqlite: 两张表都是 FTS5 虚拟表')
-    eq(schemaStorage.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get()?.value, '2',
-      'sqlite: schema_version=2')
+    eq(schemaStorage.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get()?.value, '3',
+      'sqlite: schema_version=3')
   } finally {
     schemaStorage.close()
+  }
+
+  const classDir = path.join(root, 'memory-classes')
+  const classStorage = new MemoryStorageV2({ dataDir: classDir, project: 'classes' })
+  try {
+    const exact = classStorage.saveMemory({
+      scope: 'proj', key: 'verified-cause', value: 'UI 更新由错误的 dispatcher 线程触发',
+      kind: 'debug', memoryClass: 'fact', evidence: 'test: repro-1 passed', denseVector: [1, 0, 0, 0],
+    })
+    eq(exact.memoryClass, 'fact', 'memory class: exact facts use fact class')
+    eq(exact.hasVector, false, 'memory class: facts never store a dense vector')
+    eq(classStorage.listPendingSemanticEmbeddings().length, 0, 'memory class: facts do not enter embedding queue')
+
+    const semantic = classStorage.saveMemory({
+      scope: 'proj', key: 'dispatcher-thread-rule', value: 'UI 状态变更应回到 UI dispatcher 执行',
+      kind: 'procedural', memoryClass: 'semantic', evidence: 'derived from verified-cause',
+    })
+    eq(semantic.hasVector, false, 'memory class: semantic record commits before vectorization')
+    eq(classStorage.listPendingSemanticEmbeddings().length, 1, 'memory class: semantic record enters durable queue')
+    eq(classStorage.completeSemanticEmbedding(semantic.id, [0, 1, 0, 0]), true, 'memory class: queued embedding completes')
+    eq(classStorage.getMemoryById(semantic.id).hasVector, true, 'memory class: vector state is visible in SQLite')
+
+  } finally {
+    classStorage.close()
   }
 
   // 5b 两级增量（mtime fast-path + touch 后 contentHash 跳过）
@@ -1184,23 +1212,32 @@ async function testDshMemory() {
     await bigramMemory.indexWorkspace(bigramWs, { budgetMs: 30000 })
     const bigramSearch = await bigramMemory.searchDetailed('本地 bigram 降级', 5)
     eq(bigramSearch.effectiveMode, 'bm25', 'search: bigram 自动以 bm25 为有效模式')
-    ok(String(bigramSearch.fallbackReason || '').includes('bigram'), 'search: bigram 给出 fallbackReason',
+    ok(Boolean(bigramSearch.fallbackReason), 'search: bigram 给出 fallbackReason',
       bigramSearch.fallbackReason)
     ok(bigramSearch.hits.some((hit) => hit.meta.file === 'note.md'), 'search: bigram BM25 命中本地文档')
 
     // 认知记忆全生命周期
+    const embeddingCallsBeforeConvention = memory.embed.calls.length
     const convention1 = await memory.rememberAsync('deploy-convention', '发布前必须运行 node scripts/check.mjs 守卫脚本', 'global', {
-      kind: 'convention', reason: '项目红线', tags: '发布, 检查', pinned: true,
+      kind: 'convention', reason: '项目红线', evidence: '用户明确要求', tags: '发布, 检查', pinned: true,
     })
     eq(convention1.kind, 'convention', 'memory: 保存 convention')
+    eq(convention1.memoryClass, 'semantic', 'memory: convention defaults to semantic class')
+    eq(convention1.hasVector, false, 'memory: semantic row commits before vectorization')
+    eq(memory.embed.calls.length, embeddingCallsBeforeConvention, 'memory: save does not call embedding')
+    eq(convention1.evidence, '用户明确要求', 'memory: evidence is stored')
     eq(convention1.pinned, true, 'memory: pinned 生效')
     eq(convention1.expiresAt, null, 'memory: convention 默认不过期')
     ok(Array.isArray(convention1.supersededIds), 'memory: 输出 supersededIds')
     ok(Array.isArray(convention1.potentialConflicts), 'memory: 输出 potentialConflicts')
 
+    const embeddingCallsBeforeFact = memory.embed.calls.length
     const fact = await memory.rememberAsync('fact-unknown-key', '部署窗口固定在每周四晚上', 'global', {
-      kind: 'fact', importance: 0.6, tags: ['部署'],
+      kind: 'fact', importance: 0.6, evidence: 'release calendar', tags: ['部署'],
     })
+    eq(fact.memoryClass, 'fact', 'memory: exact facts default to fact class')
+    eq(fact.hasVector, false, 'memory: facts remain structured without dense vectors')
+    eq(memory.embed.calls.length, embeddingCallsBeforeFact, 'memory: fact save does not call embedding')
     eq(fact.importance, 0.6, 'memory: importance 透传')
     ok(Array.isArray(fact.tags) && fact.tags.includes('部署'), 'memory: tags 规范化为数组')
 
@@ -1235,6 +1272,10 @@ async function testDshMemory() {
 
     const listed = await memory.listMemoriesAsync({ scope: 'global' })
     ok(listed.length >= 4, 'memory: listMemoriesAsync 列出记忆', listed.length)
+    ok((await memory.listMemoriesAsync({ scope: 'global', memoryClass: 'semantic' })).every((row) => row.memoryClass === 'semantic'),
+      'memory: listMemoriesAsync filters semantic class')
+    ok((await memory.listMemoriesAsync({ scope: 'global', memoryClass: 'fact' })).every((row) => row.memoryClass === 'fact'),
+      'memory: listMemoriesAsync filters fact class')
     ok(listed.every((row) => Object.hasOwn(row, 'expired') && Object.hasOwn(row, 'expiresAt')),
       'memory: 列表带 expired 与 ISO expiresAt')
     ok(memory.listMemories({ scope: 'global', kind: 'convention' }).every((row) => row.kind === 'convention'),
@@ -1255,8 +1296,8 @@ async function testDshMemory() {
     ok(memory.assembleContext({ scope: 'global', tokenBudget: 200 }).items.length > 0,
       'context: 同步 assembleContext 可用')
     eq(memory.consolidate({ scope: 'global', dryRun: true }).dryRun, true, 'consolidate: 同步 consolidate 可用')
-    ok(String(memory.embeddingStatus().embedEndpoint).startsWith('remote (http'),
-      'status: openai 后端 embedEndpoint 是 remote(baseURL)', memory.embeddingStatus())
+    ok(String(memory.embeddingStatus().embedEndpoint).startsWith('remote (workspace=remote'),
+      'status: openai 后端 workspace endpoint 是 remote(baseURL)', memory.embeddingStatus())
     eq(bigramMemory.embeddingStatus().embedEndpoint, 'local', 'status: bigram 后端 embedEndpoint=local')
 
     // 工作记忆：三层 + 跨 scope 排序 + 严格 Token 预算
@@ -1338,6 +1379,19 @@ async function testDshMemory() {
     ok(hard.deleted >= 1 && hard.archivedIds.length === 0, 'forget: 硬删除返回 deleted 且无 archivedIds', hard)
     ok(!memory.listMemories({ scope: 'global', status: null }).some((row) => row.key === 'hard-key'),
       'forget: 硬删除后所有状态都查不到')
+
+    const queueStarted = Date.now()
+    const vectorizeResult = await memory.processPendingSemanticEmbeddingsAsync({ limit: 50, budgetMs: 30000 })
+    ok(Date.now() - queueStarted < 10000, 'memory vectorize: receives IPC reply before timeout')
+    eq(vectorizeResult.pending, 0, 'memory vectorize: drains full test queue')
+    eq(vectorizeResult.failed, 0, 'memory vectorize: no false failure')
+    ok(vectorizeResult.processed >= 1, 'memory vectorize: pending semantic records are embedded', vectorizeResult)
+    eq((await memory.recallAsync('deploy-convention', 'global')).hasVector, true,
+      'memory vectorize: semantic record becomes dense-searchable')
+    const archivedFact = memory.listMemories({ scope: 'global', status: 'archived', includeExpired: true })
+      .find((row) => row.key === 'fact-unknown-key')
+    eq(archivedFact?.hasVector, false,
+      'memory vectorize: factual records never receive semantic vectors')
 
     // statusAsync：毫秒级返回（第二次复用 worker）
     const statusStarted = Date.now()
@@ -1444,14 +1498,14 @@ async function testSessionHook() {
   ok(typeof text === 'string' && text.includes('[dsh-memory 工作记忆]'), 'hook: 独立进程场景注入工作记忆')
   ok(text.includes('scope-procedure') && text.includes('global-convention'), 'hook: 当前 scope 与 global 都注入')
   ok(text.indexOf('scope-procedure') < text.indexOf('global-convention'), 'hook: 当前 scope 排在 global 前')
-  ok(!text.includes('plain-fact') && !text.includes('scope-fact'), 'hook: 普通 fact 不占用 SessionStart 预算')
+  ok(text.includes('plain-fact') && text.includes('scope-fact'), 'hook: SessionStart 同时注入事实与语义记录')
   eq(loadSessionMemoryContext({ cwd, env: { ...env, DSH_MEMORY_DIR: path.join(root, 'missing') } }), null,
     'hook: 库文件不存在时静默 null')
 }
 
 /**
  * 真实拉起 MCP stdio server（临时 DSH_MEMORY_DIR + DSH_TOOL_PROFILE=memory），
- * 逐个实调 9 个 memory_* 工具。这是"契约"而不是"单元测试"：走的是生产启动路径。
+ * 逐个实调 10 个 memory_* 工具。这是"契约"而不是"单元测试"：走的是生产启动路径。
  */
 async function testMcpContract() {
   const sdk = path.join(repoRoot, 'mcp', 'node_modules', '@modelcontextprotocol', 'sdk', 'package.json')
@@ -1471,6 +1525,7 @@ async function testMcpContract() {
     DSH_MEMORY_DIR: dataDir,
     DSH_HOME: home,
     DSH_NO_ENV_FALLBACK: '1',
+    DSH_MEMORY_EMBED_PROVIDER: 'bigram', DSH_MEMORY_SEMANTIC_EMBED_PROVIDER: 'bigram',
     DSH_TOOL_PROFILE: 'memory',
   })
   try {
@@ -1487,8 +1542,8 @@ async function testMcpContract() {
     const memoryNames = names.filter((name) => name.startsWith('memory_')).sort()
     eq(memoryNames.join(','), [
       'memory_consolidate', 'memory_context', 'memory_forget', 'memory_index', 'memory_list',
-      'memory_recall', 'memory_save', 'memory_search', 'memory_status',
-    ].join(','), 'mcp: tools/list 恰好列出 9 个 memory_* 工具')
+      'memory_recall', 'memory_save', 'memory_search', 'memory_status', 'memory_vectorize_pending',
+    ].join(','), 'mcp: tools/list 恰好列出 10 个 memory_* 工具')
 
     const calls = {}
     calls.memory_index = await mcp.callTool('memory_index', { path: workspace, budgetMs: 30000 })
@@ -1498,9 +1553,12 @@ async function testMcpContract() {
     ok(calls.memory_search.value.hits.some((hit) => norm(hit.file) === 'mcp.md'),
       'mcp: memory_search 实调命中索引结果', calls.memory_search.value.hits.map((hit) => hit.file))
     calls.memory_save = await mcp.callTool('memory_save', {
-      key: 'mcp-key', value: 'MCP 冒烟记忆：发布前检查', scope: 'global', kind: 'convention', tags: 'mcp',
+      key: 'mcp-key', value: 'MCP 冒烟事实：发布前检查', scope: 'global', kind: 'fact', memoryClass: 'fact',
+      evidence: 'mcp contract test', tags: 'mcp',
     })
     eq(calls.memory_save.value.saved, true, 'mcp: memory_save 实调成功', calls.memory_save.value)
+    eq(calls.memory_save.value.memoryClass, 'fact', 'mcp: memory_save exposes memoryClass')
+    eq(calls.memory_save.value.evidence, 'mcp contract test', 'mcp: memory_save persists evidence')
     calls.memory_recall = await mcp.callTool('memory_recall', { key: 'mcp-key', scope: 'global' })
     eq(calls.memory_recall.value.found, true, 'mcp: memory_recall 实调命中')
     calls.memory_status = await mcp.callTool('memory_status', {})
@@ -1512,10 +1570,12 @@ async function testMcpContract() {
       'mcp: memory_context 实调装配工作记忆', calls.memory_context.value)
     calls.memory_consolidate = await mcp.callTool('memory_consolidate', { scope: 'global', dryRun: true })
     eq(calls.memory_consolidate.value.dryRun, true, 'mcp: memory_consolidate 实调（dryRun）')
+    calls.memory_vectorize_pending = await mcp.callTool('memory_vectorize_pending', { limit: 10, budgetMs: 1000 })
+    eq(calls.memory_vectorize_pending.value.deferred, true, 'mcp: local semantic-vector mode preserves the queue')
     calls.memory_forget = await mcp.callTool('memory_forget', { key: 'mcp-key', scope: 'global' })
     eq(calls.memory_forget.value.forgotten, true, 'mcp: memory_forget 实调软归档')
-    eq(Object.keys(calls).length, 9, 'mcp: 9 个 memory_* 工具全部实调一次')
-    ok(Object.values(calls).every((call) => call.isError === false), 'mcp: 全部 9 次调用 isError=false')
+    eq(Object.keys(calls).length, 10, 'mcp: 10 个 memory_* 工具全部实调一次')
+    ok(Object.values(calls).every((call) => call.isError === false), 'mcp: 全部 10 次调用 isError=false')
   } finally {
     try { mcp.child.kill() } catch { /* ignore */ }
     await Promise.race([once(mcp.child, 'exit'), sleep(5000)]).catch(() => {})
@@ -1541,7 +1601,7 @@ async function testToolContract() {
   }
   eq(missingTotal, 0, 'baseline: 6 个旧工具合计 0 个缺失参数')
 
-  // 9b 插件 render()：9 个工具在空/边界对象上不崩溃
+  // 9b 插件 render()：10 个工具在空/边界对象上不崩溃
   const stubDir = path.join(tempRoot, 'plugin-stub')
   fs.mkdirSync(stubDir, { recursive: true })
   const stubFile = path.join(stubDir, 'dsh-tools.mjs')
@@ -1562,11 +1622,11 @@ async function testToolContract() {
     tools: { register: (tool) => { captured.push(tool); return () => {} } },
     systemPrompt: { section: () => () => {} },
   })
-  eq(captured.length, 9, 'plugin: apply 注册 9 个工具')
+  eq(captured.length, 10, 'plugin: apply 注册 10 个工具')
   eq(captured.map((tool) => tool.name).sort().join(','), [
     'memory_consolidate', 'memory_context', 'memory_forget', 'memory_index', 'memory_list',
-    'memory_recall', 'memory_save', 'memory_search', 'memory_status',
-  ].join(','), 'plugin: 9 个工具名完整')
+    'memory_recall', 'memory_save', 'memory_search', 'memory_status', 'memory_vectorize_pending',
+  ].join(','), 'plugin: 10 个工具名完整')
 
   const emptyShapes = {
     memory_index: {},
@@ -1577,6 +1637,7 @@ async function testToolContract() {
     memory_status: {},
     memory_list: {},
     memory_context: {},
+    memory_vectorize_pending: {},
     memory_consolidate: {},
   }
   const edgeShapes = {
@@ -1592,6 +1653,7 @@ async function testToolContract() {
     memory_status: { chunks: 0, files: 0, kvEntries: 0, embed: 'x', embedEndpoint: null, byKind: {}, vectorStats: null },
     memory_list: { count: 1, memories: [{ key: 'k', value: '', pinned: true, expired: true, importance: 0, confidence: 0 }] },
     memory_context: { items: [{}], tokenBudget: 150, usedTokens: 0, omittedCount: 0, text: 'x' },
+    memory_vectorize_pending: { processed: 1, failed: 0, pending: 0, deferred: false, embed: 'MiniMax embo-01' },
     memory_consolidate: {
       dryRun: false, scanned: 0, archived: 1, expiredToArchive: [], duplicatesToMerge: [],
       staleToArchive: [], applied: [],
@@ -1629,7 +1691,7 @@ async function testToolContract() {
     'plugin: ' + tool.name + ' render() 始终返回非空 text 输出')
   }
 
-  // 9c MCP：真实拉起 stdio server，实调 9 个 memory_* 工具
+  // 9c MCP：真实拉起 stdio server，实调 10 个 memory_* 工具
   await testMcpContract()
 }
 

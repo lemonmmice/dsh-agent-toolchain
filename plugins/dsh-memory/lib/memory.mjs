@@ -12,6 +12,7 @@
 // 无损导入（importLegacyKvIfNeeded），绝不改写旧文件。
 import fs from "node:fs";
 import path from "node:path";
+import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import { splitIntoChunks, CHUNKER_VERSION, detectLanguage } from "./chunker.mjs";
 import { MemoryStorageV2 } from "./storage-v2.mjs";
@@ -52,9 +53,6 @@ const DEFAULT_CONCURRENCY = Math.max(1, Math.min(16, Number(process.env.DSH_MEMO
 const DEFAULT_MAX_FILE_BYTES = Math.max(64 * 1024, Number(process.env.DSH_MEMORY_MAX_FILE_BYTES) || 2 * 1024 * 1024);
 /** 检索查询的 embedding 上界：远端不可用时必须能在一次工具调用的容忍范围内降级。 */
 const SEARCH_EMBED_TIMEOUT_MS = Math.max(1000, Number(process.env.DSH_MEMORY_SEARCH_EMBED_TIMEOUT_MS) || 10000);
-/** 保存记忆时 best-effort 计算 dense vector 的上界；失败不阻断保存。 */
-const SAVE_EMBED_TIMEOUT_MS = Math.max(1000, Number(process.env.DSH_MEMORY_SAVE_EMBED_TIMEOUT_MS) || 5000);
-
 function clamp01(value) {
   const number = Number(value);
   if (!Number.isFinite(number)) return 0;
@@ -142,7 +140,7 @@ function normalizeByKind(byKind) {
 export function defaultDataDir() {
   // 用户级配置 → 经 env-fallback（DSH 宿主是长活进程，进程环境里没有用户后来设的变量）。
   if (envOr("DSH_MEMORY_DIR")) return envOr("DSH_MEMORY_DIR");
-  const home = envOr("DSH_HOME") || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, ".dsh") : "");
+  const home = envOr("DSH_HOME") || path.join(homedir(), ".dsh");
   return path.join(home, "memory");
 }
 
@@ -355,6 +353,8 @@ export function assembleWorkingMemory(storage, {
       key: memory.key,
       value: memory.value,
       kind: memory.kind,
+      memoryClass: memory.memoryClass,
+      evidence: memory.evidence,
       pinned: memory.pinned === true,
       importance: memory.importance,
       confidence: memory.confidence,
@@ -365,7 +365,9 @@ export function assembleWorkingMemory(storage, {
     };
     // 一条记忆压成一行：换行会破坏 Markdown 列表结构，也浪费预算。
     const compact = String(memory.value ?? "").replace(/\s+/g, " ").trim();
-    const line = `- (${item.kind}) ${item.key}: ${compact.slice(0, 300)}`;
+    const evidence = typeof item.evidence === "string" ? item.evidence : "";
+    const line = `- [${item.memoryClass || "fact"}] (${item.kind}) ${item.key}: ${compact.slice(0, 300)}`
+      + (evidence ? ` 证据：${evidence.replace(/\s+/g, " ").slice(0, 100)}` : "");
     const cost = estimateTokens(line);
     if (usedTokens + cost > budget) {
       omittedCount++;
@@ -474,7 +476,7 @@ export function consolidateMemories(storage, {
       if (assigned.has(winner.id)) continue;
       for (let j = i + 1; j < ordered.length; j++) {
         const loser = ordered[j];
-        if (assigned.has(loser.id)) continue;
+        if (winner.memoryClass !== loser.memoryClass || assigned.has(loser.id)) continue;
         const similarity = tokenSetSimilarity(tokens.get(winner.id), tokens.get(loser.id));
         if (similarity < threshold) continue;
         assigned.add(loser.id);
@@ -556,12 +558,16 @@ export function chunkEmbeddingText(relPath, chunk) {
 }
 
 export class DshMemory {
-  constructor({ dataDir = null, project = "default", embedProvider = null, quantized = undefined } = {}) {
+  constructor({ dataDir = null, project = "default", embedProvider = null, memoryEmbedProvider = null, quantized = undefined } = {}) {
     this.dataDir = dataDir || defaultDataDir();
     this.project = project;
     // 量化开关的优先级：显式参数 > 环境变量 > 关闭。
     this.quantized = quantized !== undefined ? Boolean(quantized) : process.env.DSH_MEMORY_QUANTIZED === "1";
     this.embed = embedProvider || new EmbedProvider({ cacheDir: path.join(this.dataDir, ".cache") });
+    this.memoryEmbed = memoryEmbedProvider || embedProvider || new EmbedProvider({
+      cacheDir: path.join(this.dataDir, ".cache"),
+      provider: process.env.DSH_MEMORY_SEMANTIC_EMBED_PROVIDER || "bigram",
+    });
     this.storage = new MemoryStorageV2({
       dataDir: this.dataDir,
       project: this.project,
@@ -895,26 +901,29 @@ export class DshMemory {
 
     let effectiveMode = requestedMode;
     let fallbackReason = null;
-    let vector = null;
-    if (requestedMode !== "bm25") {
-      if (this.embed.mode === "bigram") {
-        // 本地 bigram 没有任何 dense 向量；强制走 BM25，绝不为查询发网络请求。
+    let workspaceVector = null;
+    let memoryVector = null;
+    if (requestedMode !== "bm25" && findSensitive(queryText).length) {
+      effectiveMode = "bm25";
+      fallbackReason = "Sensitive query kept local";
+    } else if (requestedMode !== "bm25") {
+      const deadline = Date.now() + SEARCH_EMBED_TIMEOUT_MS;
+      const tasks = [];
+      if (domain !== "memory" && this.embed.mode !== "bigram") {
+        tasks.push(this.embed.embed(queryText, { inputType: "query", deadline })
+          .then((value) => { workspaceVector = value })
+          .catch((error) => { fallbackReason ||= "workspace query embedding failed: " + String(error?.message || error) }));
+      }
+      if (domain !== "workspace" && settings.memoryClass !== "fact" && this.memoryEmbed.mode !== "bigram") {
+        tasks.push(this.memoryEmbed.embed(queryText, { inputType: "query", deadline })
+          .then((value) => { memoryVector = value })
+          .catch((error) => { fallbackReason ||= "semantic memory query embedding failed: " + String(error?.message || error) }));
+      }
+      await Promise.all(tasks);
+      if (!workspaceVector && !memoryVector) {
         effectiveMode = "bm25";
-        fallbackReason = "本地 bigram 模式没有 dense 向量，自动使用 BM25 词法检索";
-      } else {
-        try {
-          vector = await this.embed.embed(queryText, {
-            inputType: "query",
-            deadline: Date.now() + SEARCH_EMBED_TIMEOUT_MS,
-          });
-        } catch (error) {
-          if (requestedMode === "hybrid") {
-            effectiveMode = "bm25";
-            fallbackReason = String(error?.message || error);
-          } else {
-            throw new Error("vector search unavailable: " + String(error?.message || error));
-          }
-        }
+        fallbackReason ||= "no dense embedding provider is available; using BM25";
+        if (requestedMode === "vector") throw new Error("vector search unavailable: " + fallbackReason);
       }
     }
 
@@ -922,12 +931,15 @@ export class DshMemory {
     const payload = {
       action: "search",
       query: queryText,
-      vector,
+      vector: memoryVector || workspaceVector,
+      workspaceVector,
+      memoryVector,
       limit,
       options: {
         domain,
         scope: settings.scope,
         kind: settings.kind,
+        memoryClass: settings.memoryClass,
         pathPrefix: settings.pathPrefix,
         rootDir: settings.rootDir,
         language: settings.language,
@@ -949,6 +961,8 @@ export class DshMemory {
       if (requestedMode === "hybrid" && effectiveMode !== "bm25") {
         fallbackReason = "dense retrieval failed: " + String(error?.message || error);
         payload.vector = null;
+        payload.workspaceVector = null;
+        payload.memoryVector = null;
         payload.options.effectiveMode = "bm25";
         result = (await this.readService().call(payload)).value;
         effectiveMode = "bm25";
@@ -1047,7 +1061,9 @@ export class DshMemory {
    */
   rememberMetadata(value, {
     kind = "fact",
+    memoryClass,
     reason = "",
+    evidence = "",
     ttlDays,
     source,
     importance,
@@ -1060,9 +1076,19 @@ export class DshMemory {
     if (!MEMORY_KINDS.includes(normalizedKind)) {
       throw new Error("kind must be one of " + MEMORY_KINDS.join(", "));
     }
+    const normalizedClass = memoryClass === undefined
+      ? (normalizedKind === "convention" || normalizedKind === "procedural" ? "semantic" : "fact")
+      : String(memoryClass);
+    if (normalizedClass !== "fact" && normalizedClass !== "semantic") {
+      throw new Error("memoryClass must be fact or semantic");
+    }
     const reasonText = String(reason ?? "");
     if ([...reasonText].length > 200) {
       throw new Error("reason must be a string of at most 200 characters");
+    }
+    const evidenceText = typeof evidence === "string" ? evidence : memoryValueText(evidence ?? "");
+    if ([...evidenceText].length > 1000) {
+      throw new Error("evidence must be a string of at most 1000 characters");
     }
     if (ttlDays !== undefined && (typeof ttlDays !== "number" || !Number.isFinite(ttlDays) || ttlDays < 0)) {
       throw new Error("ttlDays must be a non-negative, finite expiry interval");
@@ -1091,7 +1117,7 @@ export class DshMemory {
     } catch {
       scannedValue = String(value ?? "");
     }
-    const hits = [...findSensitive(scannedValue), ...findSensitive(reasonText)];
+    const hits = [...findSensitive(scannedValue), ...findSensitive(reasonText), ...findSensitive(evidenceText)];
     if (hits.length) {
       const names = [...new Set(hits.map((hit) => hit.name))].join(", ");
       throw new Error("value/reason contains sensitive content (" + names + ") — rewrite without tokens/keys and retry");
@@ -1099,7 +1125,9 @@ export class DshMemory {
 
     return {
       kind: normalizedKind,
+      memoryClass: normalizedClass,
       reason: reasonText,
+      evidence: evidenceText || null,
       tags: normalizeTags(tags),
       importance: importanceValue,
       confidence: confidenceValue,
@@ -1127,7 +1155,9 @@ export class DshMemory {
       key,
       value: valueText,
       kind: metadata.kind,
+      memoryClass: metadata.memoryClass,
       reason: metadata.reason,
+      evidence: metadata.evidence,
       tags: metadata.tags,
       importance: metadata.importance,
       confidence: metadata.confidence,
@@ -1145,39 +1175,76 @@ export class DshMemory {
   }
 
   remember(key, value, scope = "global", options = {}) {
+    if ([key, scope, ...normalizeTags(options.tags)].some(text => findSensitive(text).length)) throw new Error("Sensitive memory metadata");
     const metadata = this.rememberMetadata(value, options);
     return this._saveNow(key, value, scope, metadata, null);
   }
 
-  /**
-   * 异步保存（跨进程写）：best-effort 用 `inputType: 'db'` 在 5 秒内拿到 dense
-   * vector；失败不阻断保存（denseVector=null），保证"存得下"优先于"存得全"。
-   * 冲突检测与写入都在 write-process 里完成。
-   */
+  /** 事实和语义文本都先写入 SQLite；语义向量由会话结束后的队列处理。 */
   async rememberAsync(key, value, scope = "global", options = {}) {
+    if ([key, scope, ...normalizeTags(options.tags)].some(text => findSensitive(text).length)) throw new Error("Sensitive memory metadata");
     const metadata = this.rememberMetadata(value, options);
-    let denseVector = null;
-    if (this.embed.mode !== "bigram") {
-      try {
-        const valueText = memoryValueText(value);
-        const embedText = [key, valueText, metadata.reason, metadata.tags.join(" ")].filter(Boolean).join("\n");
-        const vector = await this.embed.embed(embedText, {
-          inputType: "db",
-          deadline: Date.now() + SAVE_EMBED_TIMEOUT_MS,
-        });
-        if (Array.isArray(vector)) denseVector = vector;
-      } catch {
-        denseVector = null; // best-effort：失败就退化为纯词法记忆
-      }
-    }
     return (await this.writeService().call({
       action: "save",
       key,
       value: memoryValueText(value),
       scope,
       metadata,
-      denseVector,
+      denseVector: null,
     })).value;
+  }
+
+  async processPendingSemanticEmbeddingsAsync({ limit = 50, budgetMs = 30000 } = {}) {
+    const boundedBudget = Math.max(1000, Math.min(300000, Number(budgetMs) || 30000));
+    const deadline = Date.now() + boundedBudget;
+    const queued = (await this.readService().call({
+      action: "pendingSemanticEmbeddings",
+      limit,
+    })).value;
+    if (this.memoryEmbed.mode === "bigram") {
+      return { processed: 0, failed: 0, pending: (await this.statusAsync()).pendingSemanticEmbeddings, deferred: true, reason: "remote_embedding_not_explicitly_enabled" };
+    }
+
+    let processed = 0;
+    let failed = 0;
+    const failures = [];
+    for (const item of queued) {
+      if (Date.now() >= deadline) break;
+      const embedText = item.value;
+      try {
+        const sensitive = findSensitive(embedText);
+        if (sensitive.length) {
+          await this.writeService().call({
+            action: "failSemanticEmbedding",
+            id: item.id,
+            error: "semantic memory contains sensitive content and was not sent",
+            blocked: true,
+          });
+          failed++;
+          continue;
+        }
+        const denseVector = await this.memoryEmbed.embed(embedText, { inputType: "db", deadline });
+        const result = await this.writeService().call({ action: "completeSemanticEmbedding", id: item.id, denseVector });
+        if (result.value) processed++;
+      } catch (error) {
+        const current = await this.recallAsync(item.key, item.scope, { touch: false }).catch(() => null);
+        if (current?.id === item.id && current.hasVector === true) {
+          processed++;
+          continue;
+        }
+        failed++;
+        failures.push({ key: item.key, error: String(error?.message || error).slice(0, 180) });
+        try {
+          await this.writeService().call({
+            action: "failSemanticEmbedding",
+            id: item.id,
+            error: String(error?.message || error).slice(0, 300),
+          });
+        } catch { /* the pending row remains available for a later retry */ }
+      }
+    }
+    const remaining = (await this.statusAsync()).pendingSemanticEmbeddings;
+    return { processed, failed, pending: remaining, deferred: false, failures: failures.slice(0, 5) };
   }
 
   recall(key, scope = "global", { includeHistory = false, touch = true } = {}) {
@@ -1225,9 +1292,9 @@ export class DshMemory {
   async assembleContextAsync(opts = {}) {
     const query = String(opts.query ?? "");
     let denseVector = null;
-    if (query.trim() && this.embed.mode !== "bigram") {
+    if (query.trim() && !findSensitive(query).length && this.memoryEmbed.mode !== "bigram") {
       try {
-        const vector = await this.embed.embed(query, {
+        const vector = await this.memoryEmbed.embed(query, {
           inputType: "query",
           deadline: Date.now() + SEARCH_EMBED_TIMEOUT_MS,
         });
@@ -1329,6 +1396,10 @@ export class DshMemory {
       chunks: Number(stats?.chunks) || 0,
       kvEntries: Number(stats?.kvEntries) || 0,
       byKind: normalizeByKind(stats?.byKind),
+      byMemoryClass: stats?.byMemoryClass || { fact: 0, semantic: 0 },
+      pendingSemanticEmbeddings: Number(stats?.pendingSemanticEmbeddings) || 0,
+      failedSemanticEmbeddings: Number(stats?.failedSemanticEmbeddings) || 0,
+      blockedSemanticEmbeddings: Number(stats?.blockedSemanticEmbeddings) || 0,
       expired: Number(stats?.expired) || 0,
       files: Number(stats?.files) || 0,
       byStatus: stats?.byStatus || {},
@@ -1343,20 +1414,23 @@ export class DshMemory {
     };
   }
 
-  /** embedding 后端与**数据去向**：openai/minimax 都走远端，bigram 才是本地。 */
+  /** 工作区索引和语义记忆使用独立 embedding 后端，避免把文件代码默认发往远端。 */
   embeddingStatus() {
-    const mode = this.embed.mode;
-    const endpoint = mode === "minimax"
-      ? "remote (api.minimax.chat)"
-      : mode === "openai"
-        ? "remote (" + (this.embed.baseURL || "unknown endpoint") + ")"
-        : "local";
+    const endpointOf = (provider) => {
+      if (provider.mode === "bigram") return "local";
+      return "remote (" + new URL(provider.baseURL).origin + ")";
+    };
+    const workspaceEndpoint = endpointOf(this.embed);
+    const memoryEndpoint = endpointOf(this.memoryEmbed);
+    const hasRemote = workspaceEndpoint.startsWith("remote") || memoryEndpoint.startsWith("remote");
     return {
-      embed: this.embed.label,
-      embedEndpoint: endpoint,
-      note: mode === "bigram"
-        ? "embeddings are computed locally (bigram fallback)."
-        : "embedding runs on a REMOTE API: indexed file chunks and search queries leave this machine. Unset the API key to force local bigram mode.",
+      embed: "workspace=" + this.embed.label + "; semantic=" + this.memoryEmbed.label,
+      embedEndpoint: hasRemote
+        ? "remote (workspace=" + workspaceEndpoint + "; semantic=" + memoryEndpoint + ")"
+        : "local",
+      workspaceEmbedEndpoint: workspaceEndpoint,
+      memoryEmbedEndpoint: memoryEndpoint,
+      note: "workspace chunks use " + workspaceEndpoint + "; semantic memory and memory-search queries use " + memoryEndpoint + ".",
     };
   }
 

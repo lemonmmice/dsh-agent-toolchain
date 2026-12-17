@@ -1,121 +1,110 @@
 # dsh-memory
 
-Long-term memory for coding agents: structured document/code indexing, hybrid
-retrieval, and a cognitive memory lifecycle. Ships as a DeepSeek Harness plugin
-and through the MCP server (`memory_index` / `memory_search` / `memory_save` /
-`memory_recall` / `memory_forget` / `memory_status` / `memory_list` /
-`memory_context` / `memory_consolidate`).
+**Give your next coding session the evidence behind the last fix.** Save a verified fact while debugging, then keep the reusable lesson when the work is done. Search both locally without an API key.
 
-## What it does
+[Download Windows x64](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz) · [SHA-256](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz.sha256) · [中文快速上手](#中文快速上手) · [Architecture](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-architecture.md)
 
-- `memory_index(path)` — index a directory's docs/code into SQLite FTS5 plus a
-  local Rust vector store. **Two-level incremental**: unchanged mtime/config is
-  skipped without reading the file; a changed mtime with an unchanged content
-  sha256 only refreshes metadata (no chunking, no re-embedding). Updated files
-  get their old chunks replaced atomically; chunks of deleted files are swept
-  inside the same vector batch. **Multi-root**: indexing directory B never
-  evicts directory A's chunks — eviction judges file existence on disk.
-- `memory_search(query)` — **hybrid retrieval**: dense + BM25 are fused with
-  Reciprocal Rank Fusion; memory hits are weighted by cognitive activation
-  (recency, reinforcement, importance, confidence, expiry); MMR reranks for
-  diversity with a per-file cap. Every hit carries `sourceType`
-  (`workspace`/`memory`), line ranges, symbol/heading metadata and an
-  explainable `scoreBreakdown`. `mode` is `hybrid` / `vector` / `bm25`; bigram
-  or an unavailable remote embedder degrades to BM25 with a `fallbackReason`.
-- `memory_save` / `memory_recall` / `memory_forget` / `memory_list` — five
-  cognitive kinds (`fact`, `convention`, `decision`, `debug`, `procedural`).
-  Same-key updates form a supersede chain (auditable); near-duplicate
-  different-key writes are reported as `potentialConflicts`. Forgetting is a
-  soft archive by default; `hard=true` deletes every version.
-- `memory_context(scope, query, tokenBudget)` — assemble pinned/convention/
-  procedural memories, query-relevant hits, then remaining memories by
-  activation, under a strict token budget. Returns Markdown ready to inject
-  into a prompt.
-- `memory_consolidate` — preview (default) or apply expiry archival,
-  near-duplicate supersede and stale-debug pruning; every applied change is
-  recorded in `memory_audit`.
-- `memory_status` — SQLite+FTS5 counts, memory kind/status distributions,
-  vector store sizes and the embedding endpoint (privacy-relevant).
+## Standalone install (Windows x64)
 
-## Cognitive memory lifecycle
-
-`memory_save` accepts `kind`, `reason` (up to 200 characters), `ttlDays`
-(`debug` defaults to 14 days, others never expire), `importance` (0..1,
-per-kind prior), `confidence` (0..1, default 0.8), comma-separated `tags`,
-`pinned`, and `supersedes`. Values **and** reasons are screened by the
-fail-closed sensitive-string filter.
-
-Recall returns the metadata plus ISO `expiresAt` and an `expired` flag without
-deleting or updating rows. `includeHistory: true` follows the supersede chain.
-Access counts/last-access times are incremented best-effort; a busy writer lock
-never fails a read (the touch is skipped and the read retried). Only
-`memory_forget` (or `memory_consolidate`) changes lifecycle status.
-
-Retrieval is explainable: `scoreBreakdown` contains `final`, `rrf`, `rrfNorm`,
-`denseRank/Score`, `bm25Rank/Score`, activation components
-(`recency`/`reinforcement`/`importance`/`confidence`), `mmrSelected` and `mode`.
-
-Incremental indexing checks the content digest, embedding endpoint/mode/model,
-declared dimensions and chunker version. Every chunk is bounded to 800 characters;
-remote requests receive the remaining indexing deadline. Search hits retain
-their source root, digest/version and explicit truncation metadata. Directory
-enumeration and cold index loading remain synchronous; a budget is not a promise
-that those filesystem operations can be interrupted.
-
-From the monorepo root, build with Rust and the platform linker (Windows:
-Visual C++ build tools):
+Use **Node.js 24 x64** and DeepSeek Harness (tested on DSH `0.3.0-rc.2`). The archive includes the native vector module. No checkout, Rust toolchain or cloud account required.
 
 ```powershell
-npm run build:memory-store
+dsh plugin --profile web add https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz
 ```
 
-Deploy the whole plugin including `bin/<platform>-<Node architecture>/memory-store.node`.
-Consumers do not need Rust. `DSH_MEMORY_STORE_NATIVE` optionally overrides the
-module path. The same adapter is used by DSH and MCP; restart both after deployment.
-Windows x64 is validated; Linux GNU/macOS build targets are provided but untested.
+Restart the web profile. Ask your agent to run `memory_status`. Expect `sqlite-fts5+dshvec` and two `local` embedding endpoints. If the profile already loads a source copy, remove the duplicate registration before installing.
 
-Storage is `memory-v2.sqlite` (SQLite WAL + FTS5 for files/chunks/memories
-and the audit trail) plus `vectors/<namespace>.dshvec` files written by the Rust
-`CompactVectorStore` (dense SoA buffers, stable top-k, staged replacement and a
-`.bak` backup). The Rust store keeps the vector file as the source of truth;
-external changes cause reloads, while conflicting unflushed batches fail instead
-of overwriting them. File embedding results are published as complete files;
-failed reindexing keeps the previous complete snapshot, and final flush errors
-reach the caller. The legacy `kv.mjs` / `kv.jsonl` / `kv.sqlite` files are
-imported **read-only once** (`importLegacyKvIfNeeded`) and are never modified.
+<details>
+<summary>Verify a manual download and install the local file</summary>
 
-In bigram fallback mode no dense vectors are produced for workspace chunks:
-FTS5 BM25 carries lexical retrieval, so no network request is made and no
-stale sparse vectors need to be migrated. `status()` and `statusAsync()` report
-the active storage engine, vector counts and database size. See
-[validation and timings](../../docs/memory-store-rust.md).
+Download both links above into the same directory. Run in PowerShell from that directory.
 
-## Hygiene guarantees
+```powershell
+$file = 'dsh-memory-1.0.0-win32-x64.tgz'
+$expected = (Get-Content "$file.sha256" -Raw).Split(' ')[0]
+if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
+dsh plugin --profile web add (Resolve-Path $file).Path
+```
 
-- **Successful reindexing replaces stale chunks**: indexing a changed file replaces all of its
-  previous chunks after embedding succeeds (chunks are keyed by
-  `file:<absPath>#<chunkIndex>`); indexing a workspace also sweeps chunks
-  belonging to files that no longer exist, inside the same vector batch.
-  Failed reindexing retains the last complete snapshot, and search freshness
-  metadata identifies changed/deleted sources.
-- **Secrets never land on disk — and never leave the machine**: `memory_save`
-  runs a fail-closed sensitive-string filter (GitHub tokens, OpenAI-style
-  keys, AWS access keys, bearer tokens, private-key blocks, labeled secrets).
-  A hit rejects the save. The **index path is screened too**: a file whose
-  content trips the filter is skipped before chunking and counted as
-  `sensitiveSkipped`, so it is never embedded — and therefore never sent to
-  an embedding API.
+</details>
 
-## Data & privacy
+## Try two sessions
 
-- Remote embedding requests have a 20-second default timeout (`DSH_MEMORY_EMBED_TIMEOUT_MS`), covering both response headers and JSON body reading. Error responses are cancelled without exposing their bodies.
-- Embedding cache names use SHA-256 over the endpoint, model and input text. Older 32-bit cache files are ignored and retained; subsequent calls populate the new cache without changing stored vectors.
-- Everything lives under `~/.dsh/memory/` (override with `DSH_MEMORY_DIR` /
-  `DSH_HOME`).
-- **Embedding egress**: when a MiniMax API key (`MINIMAX_CN_API_KEY`) or an
-  OpenAI-compatible key (`DSH_MEMORY_EMBED_API_KEY` / `OPENAI_API_KEY`) is
-  configured, indexed chunks and search queries are embedded via the **remote**
-  endpoint (`api.minimax.chat` or the configured OpenAI base URL) — i.e. that
-  content leaves this machine. Without a key, embeddings fall back to local
-  bigram/BM25 (zero egress). `memory_status` reports the active endpoint, so the
-  choice is visible, not implicit.
+In a demo project, give the agent these two requests.
+
+> Save a fact in scope demo under ipc.reply. The payload ID overwrote the request ID, so the caller ignored a successful reply. Use “IPC regression test” as evidence.
+
+> Save a semantic lesson in scope demo under ipc.envelope. Keep correlation IDs separate from application data. Use kind procedural.
+
+Start a new chat and ask **“Use memory_context for scope demo. Why did a successful write time out, and what should we check next?”** To inspect just the supporting evidence, ask for `memory_recall` with the exact scope and key.
+
+| Record | Written by the current agent | Retrieval |
+| --- | --- | --- |
+| Fact | A confirmed observation with optional evidence | Exact key or full text |
+| Semantic | A reusable explanation or procedure | Full text immediately, optional vector search after indexing |
+| Workspace | Selected files indexed on request | File, symbol, heading or text, with freshness warnings |
+
+```mermaid
+flowchart LR
+  A[Verified result] --> F[(SQLite facts)]
+  B[Agent-written lesson] --> S[(SQLite lessons)]
+  S --> Q[Durable queue] --> V[Optional vector index]
+  F --> C[Next session]
+  S --> C
+  V --> C
+```
+
+The standalone bundle registers ten tools and agent guidance. The active agent chooses when to call them. It does not record conversations. The separate [host hooks](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/hooks/hooks.json) in the full repository add read-only startup context and background vector processing on hosts that support SessionStart and SessionEnd. DSH-only users can call the same operations with `memory_context` and `memory_vectorize_pending`.
+
+## 中文快速上手
+
+在 Windows x64 上安装 Node.js 24 和 DSH，运行上方安装命令，重启 Web 配置。没有 API Key 也可以使用本地全文检索。用下面两段话试一下。
+
+1. **当前会话**　“请在 demo 项目保存事实，键为 ipc.reply。写入成功却超时，是因为业务 ID 覆盖了请求 ID，依据是回归测试。再把‘通信编号和业务数据应分开存放’保存为语义经验。”
+2. **新会话**　“请调用 memory_context 读取 demo 项目的记忆，分开列出上次确认的根因和可复用的经验。”
+
+只安装独立包时，记忆由当前 Agent 调用工具读写。使用同一个项目名作为 scope，避免跨项目混用。插件不读取聊天日志，不额外调用聊天模型。开启远程向量化前，请先核对下表的数据去向。
+
+## Tools
+
+| Goal | Calls |
+| --- | --- |
+| Remember and verify | `memory_save`, `memory_recall`, `memory_list` |
+| Resume a task | `memory_context`, `memory_search` |
+| Index a workspace or pending lessons | `memory_index`, `memory_vectorize_pending` |
+| Inspect, archive or forget | `memory_status`, `memory_consolidate`, `memory_forget` |
+
+Set `memoryClass` to `fact` or `semantic`. By default, `convention` and `procedural` use semantic memory. Other kinds use facts. Use a stable `scope` and `key`. Updates retain previous versions, available via `includeHistory=true`. Debug entries expire after 14 days by default. Use `ttlDays=0` to keep a verified fix. Consolidation previews changes by default. Forgetting archives the active record unless you explicitly request `hard=true`, which deletes every version of that key.
+
+## What leaves the machine?
+
+| Setting | Default | When a remote provider is enabled |
+| --- | --- | --- |
+| `DSH_MEMORY_EMBED_PROVIDER` | Local BM25 | Workspace chunks with file metadata and workspace queries |
+| `DSH_MEMORY_SEMANTIC_EMBED_PROVIDER` | Local BM25 | Saved semantic text, including eligible older entries, and memory queries |
+
+Both accept `bigram`, `minimax` or `openai-compatible`. Set the corresponding credential in your environment. MiniMax uses `MINIMAX_CN_API_KEY`. OpenAI-compatible endpoints use `DSH_MEMORY_EMBED_API_KEY` or `OPENAI_API_KEY`. Base URL and model overrides are shared across providers. Check both routes before processing pending records. A combined search can send a query to both providers. Use `mode=bm25` for local search.
+
+The SQLite database, audit trail, vectors and cache live under `~/.dsh/memory` by default. Set `DSH_MEMORY_DIR` to a private local directory to isolate a profile. Scopes organize results within a shared database. They do not enforce access permissions. The sensitive-string filter catches common credential formats but cannot detect all confidential data. Save concise, redacted observations and index only directories you intend to share with the agent.
+
+## Troubleshooting and removal
+
+- **Tools missing** — check `dsh --profile web --dump-config` for `@dsh-agent-toolchain/dsh-memory`, then restart the same profile.
+- **Pending vectors** — local mode keeps lessons searchable with FTS5. After opting in, run `memory_vectorize_pending` and check the pending and blocked counters.
+- **Remove the plugin** — run `dsh plugin --profile web remove @dsh-agent-toolchain/dsh-memory`. Your local database stays on disk.
+
+## Build and verify
+
+From the [repository root](https://github.com/lemonmmice/dsh-agent-toolchain) on Windows x64 with Node.js 24, stable Rust and Visual C++ build tools, run the following commands. The package test installs the tarball in a temporary directory and reopens saved records in a fresh process.
+
+```powershell
+npm ci
+npm ci --prefix mcp --omit=dev
+npm run build:memory-store
+npm run test:memory
+npm run check
+npm run package:dsh-memory
+npm run test:dsh-memory-package
+```
+
+For other MCP clients, see the [MCP setup guide](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/mcp/README.md). The [retrieval evaluation](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-architecture.md) documents the dataset, simulated embeddings and limitations.

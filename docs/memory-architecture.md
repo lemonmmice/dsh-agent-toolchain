@@ -54,11 +54,33 @@ Token 预算只能靠调用方自己裁。v1.0 的评测里，旧版"不知道 k
 | 混合检索与可解释排序 | 代码符号与自然语言各有短板 | 代码/CJK 分词 + 动态权重 RRF + 认知激活 + MMR + Per-File Cap + `scoreBreakdown` |
 | 认知记忆生命周期 | key 记不住、更新污染、永不遗忘 | 取代链、写时冲突检测、Token 预算装配、离线整合、审计与旧 KV 只读导入 |
 
+### 1.3 事实与语义记忆分层
+
+`kind`（fact / convention / decision / debug / procedural）描述用途；`memory_class`
+（fact / semantic）描述检索路径，两者是独立维度。
+
+- **事实**：在 SQLite `memories` 行中保存正文、`evidence_json`、置信度、有效期和来源。
+  `memory_save` 先提交 SQLite，不等待 embedding，也不为 fact 建向量。
+- **语义理解**：同样以 SQLite 行作为可审计真源。写入事务同时加入
+  `memory_embedding_jobs`。当前 agent 在足够证据下把已经理解的内容保存为 semantic；SessionEnd
+  只启动 detached worker 为这些现成记录建立向量。默认本地 BM25；只有显式设置
+  `DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=minimax` 才调用 MiniMax `embo-01`。worker 不读取或上传
+  transcript，也不调用另一个 chat 模型。失败时保留队列并继续由 FTS5 检索。向量是可重建索引，
+  不是唯一副本。
+- **会话启动**：SessionStart 只读 SQLite，在 token 预算内交替注入当前 scope / global 的
+  fact 与 semantic 记录，不加载向量、不联网。
+- **隐私边界**：工作区代码索引默认本地 bigram/BM25，只有显式配置
+  `DSH_MEMORY_EMBED_PROVIDER` 才会把文件分块发到远端。语义整理由当前会话的 agent 完成；插件不读取或外发会话日志。语义向量数据
+  只包括保存的短记忆和记忆检索 query。`memory_status` 分别显示工作区和语义记忆的数据去向。
+- **旧数据迁移**：未标记的旧记录按 `kind` 回填：convention/procedural 归 semantic，其余归
+  fact。这个规则只赋予记录类别，不自动改写旧正文。旧 JSONL workspace 向量属于文件快照，
+  不会转换成事实记录。
+
 ## 2. 三层认知记忆架构
 
 ```mermaid
 flowchart TD
-  U["Agent / MCP 客户端"] --> P["dsh-memory 插件<br/>9 个 memory_* 工具"]
+  U["Agent / MCP 客户端"] --> P["dsh-memory 插件<br/>10 个 memory_* 工具"]
 
   subgraph L1["Working Memory（每轮注入，硬预算）"]
     W1["Tier 1: pinned / convention / procedural"]
@@ -480,7 +502,7 @@ z-score/min-max 校准，校准参数会随语料、查询类型、模型版本�
   弱在检索（全文/人工）、Token 预算、去重、审计与跨进程一致性。
 
 dsh-memory 的定位是**本地优先的工程助手记忆**：把"代码库结构化索引"和"认知记忆生命周期"
-放在同一个 SQLite + Rust 向量库里，通过 DSH 插件/MCP 9 个工具暴露；不依赖服务、不做自动抽取
+放在同一个 SQLite + Rust 向量库里，通过 DSH 插件/MCP 10 个工具暴露；不依赖服务、不做自动抽取
 黑盒、所有检索分可解释。取舍是：没有 Mem0 的自动抽取、没有 Zep 的图推理、没有 Letta 的
 agent 自主分页；换来的是代码符号精度、严格 Token 预算、审计与离线可复现。
 
@@ -580,7 +602,7 @@ node scripts/check.mjs
 embed-provider（本地 mock HTTP：MiniMax 非对称 `db/query`、batch 16、缓存隔离、single-flight、
 超时与响应体脱敏）、storage-v2（WAL/FTS5、两级增量、批内清扫、取代链/审计/旧 KV 导入）、
 ranker（RRF/ACT-R/MMR）、`DshMemory` 端到端、session-start hook、DSH 插件 9 个 render 与
-MCP 9 个工具实调。所有临时数据在 `os.tmpdir()`，`finally` 清理；不读写用户真实记忆目录。
+MCP 10 个工具实调。所有临时数据在 `os.tmpdir()`，`finally` 清理；不读写用户真实记忆目录。
 
 ## 7. 已知限制与下一步
 

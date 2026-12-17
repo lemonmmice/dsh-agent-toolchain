@@ -1235,6 +1235,8 @@ function memoryHitView(hit) {
       scope: row.scope,
       key: row.key,
       kind: row.kind,
+      memoryClass: row.memoryClass,
+      evidence: row.evidence,
       value: value.slice(0, 400),
       truncated: value.length > 400,
       textLength: value.length,
@@ -1297,6 +1299,7 @@ server.tool(
       domain: args.domain,
       scope: args.scope,
       kind: args.kind,
+      memoryClass: args.memoryClass,
       pathPrefix: args.pathPrefix,
       rootDir: args.rootDir,
       language: args.language,
@@ -1306,7 +1309,7 @@ server.tool(
       mmrLambda: args.mmrLambda,
     })
     return jtext({
-      embed: mem().embed.label,
+      embed: mem().embeddingStatus().embed,
       mode: effectiveMode,
       requestedMode,
       fallbackReason: fallbackReason ?? null,
@@ -1325,7 +1328,9 @@ server.tool(
     try {
       const row = await mem().rememberAsync(args.key, args.value, args.scope, {
         kind: args.kind,
+        memoryClass: args.memoryClass,
         reason: args.reason,
+        evidence: args.evidence,
         ttlDays: args.ttlDays,
         importance: args.importance,
         confidence: args.confidence,
@@ -1387,6 +1392,7 @@ server.tool(
     const memories = await mem().listMemoriesAsync({
       scope: args.scope,
       kind: args.kind,
+      memoryClass: args.memoryClass,
       tag: args.tag,
       status,
       includeExpired: args.includeExpired === true,
@@ -1402,6 +1408,8 @@ server.tool(
         key: row.key,
         value: row.value,
         kind: row.kind,
+        memoryClass: row.memoryClass,
+        evidence: row.evidence,
         reason: row.reason,
         tags: row.tags,
         importance: row.importance,
@@ -1427,6 +1435,19 @@ server.tool(
     tokenBudget: args.tokenBudget ?? 1200,
     includeGlobal: args.includeGlobal !== false,
   }))
+)
+
+server.tool(
+  'memory_vectorize_pending',
+  mcpDescription('memory_vectorize_pending'),
+  mcpShape('memory_vectorize_pending'),
+  async (args) => jtext({
+    ...(await mem().processPendingSemanticEmbeddingsAsync({
+      limit: args.limit ?? 50,
+      budgetMs: args.budgetMs ?? 30000,
+    })),
+    embed: mem().memoryEmbed.label,
+  })
 )
 
 server.tool(

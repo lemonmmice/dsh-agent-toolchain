@@ -51,7 +51,9 @@ function idOrder(a, b) {
 function search(message) {
   const query = String(message.query ?? "");
   const limit = Math.max(1, Math.min(50, Math.trunc(Number(message.limit) || 5)));
-  const vector = message.vector;
+  const fallbackVector = message.vector;
+  const workspaceVector = Object.hasOwn(message, "workspaceVector") ? message.workspaceVector : fallbackVector;
+  const memoryVector = Object.hasOwn(message, "memoryVector") ? message.memoryVector : fallbackVector;
   const options = message.options || {};
   const mode = ["hybrid", "vector", "bm25"].includes(options.effectiveMode) ? options.effectiveMode : "bm25";
   const domain = ["all", "workspace", "memory"].includes(options.domain) ? options.domain : "all";
@@ -63,12 +65,14 @@ function search(message) {
   const mmrLambda = Number.isFinite(Number(options.mmrLambda)) ? Number(options.mmrLambda) : 0.75;
   let fallbackReason = null;
 
-  const denseEnabled = mode !== "bm25" && Boolean(vector);
+  const denseWorkspaceEnabled = mode !== "bm25" && Boolean(workspaceVector);
+  const denseMemoryEnabled = mode !== "bm25" && Boolean(memoryVector);
   const wantsWorkspace = domain !== "memory";
   const wantsMemory = domain !== "workspace";
   const memoryFilter = {
     scope: options.scope,
     kind: options.kind,
+    memoryClass: options.memoryClass,
     status: "active",
     includeExpired: options.includeExpired === true,
   };
@@ -85,9 +89,9 @@ function search(message) {
       language: options.language,
     });
     let denseWorkspace = [];
-    if (denseEnabled) {
+    if (denseWorkspaceEnabled) {
       try {
-        denseWorkspace = storage.searchWorkspaceVectors(vector, candidateLimit, { allowedIds: allowedWorkspace })
+        denseWorkspace = storage.searchWorkspaceVectors(workspaceVector, candidateLimit, { allowedIds: allowedWorkspace })
           .filter((hit) => Number(hit.score) > minDenseScore);
       } catch (error) {
         if (mode === "vector") throw error;
@@ -162,13 +166,14 @@ function search(message) {
     const allowedMemory = storage.listEligibleMemoryIds({
       scope: memoryFilter.scope,
       kind: memoryFilter.kind,
+      memoryClass: memoryFilter.memoryClass,
       status: memoryFilter.status,
       includeExpired: memoryFilter.includeExpired,
     });
     let denseMemory = [];
-    if (denseEnabled) {
+    if (denseMemoryEnabled) {
       try {
-        denseMemory = storage.searchMemoryVectors(vector, candidateLimit, { allowedIds: allowedMemory })
+        denseMemory = storage.searchMemoryVectors(memoryVector, candidateLimit, { allowedIds: allowedMemory })
           .filter((hit) => Number(hit.score) > minDenseScore);
       } catch (error) {
         if (mode === "vector") throw error;
@@ -274,6 +279,8 @@ parentPort.on("message", async (message) => {
       value = search(message);
     } else if (message.action === "list") {
       value = storage.listMemories(message.options || {}).map((memory) => decorateMemory(memory));
+    } else if (message.action === "pendingSemanticEmbeddings") {
+      value = storage.listPendingSemanticEmbeddings({ limit: message.limit });
     } else if (message.action === "context") {
       value = assembleWorkingMemory(storage, message.options || {});
     } else {

@@ -27,10 +27,11 @@ const GUIDANCE =
   '同 key 更新形成取代链，不同 key 的高相似内容会作为 potentialConflicts 警示；' +
   'memory_context 按 Token 预算把置顶/约定/流程、query 相关、认知激活三层装配成可直接注入 prompt 的 Markdown；' +
   'memory_consolidate 预览或执行过期归档、近似去重与陈旧调试记忆清理；memory_status 查看存储引擎、向量规模与 embedding 去向。' +
-  '数据（索引与记忆）存储在本地 ~/.dsh/memory/；但**embedding 走哪条路取决于配置**：' +
-  '配置了 MiniMax/OpenAI key 时，memory_index / memory_search 会把文件分块与查询发到远程 API（内容离开本机）；' +
-  '未配置 key 时才降级为本地 bigram（BM25 词法检索，不出本机）。' +
-  '**不要向用户承诺"数据不外传"——先调 memory_status 看 embedEndpoint/note 的真实取值再回答。**' +
+  '新会话首次处理项目任务时用 memory_context(scope=项目名) 读取事实和经验，记忆只供参考。' +
+  '当前 agent 的记忆纪律：确认的事实/根因/修复/验证结果一经确认，就用 memory_save(kind=fact,memoryClass=fact,evidence=...) 立即写 SQLite；' +
+  '会话收尾时由当前 agent 回顾本轮已确认内容，只将可复用规律保存为 memoryClass=semantic，不确定推测不存；随后调用 memory_vectorize_pending。' +
+  '支持 SessionEnd 的宿主可通过后台任务处理向量。插件只处理已保存 semantic 短记忆的向量，不读取 transcript、不调用 chat 模型。' +
+  '工作区代码索引默认本地 bigram/BM25；语义记忆也默认本地，只有显式设置 DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=minimax 才使用 embo-01；memory_status 会分别显示两条去向。' +
   '卫生保证：memory_save 与 index 都对 token/密钥等敏感字符串做 fail-closed 拦截；软删除/归档保留历史与审计。' +
   '用户提到「记住这个约定 / 查一下项目里怎么做的 / 帮我记住 / 整理一下记忆」等需要跨会话记忆的场景时，优先使用这些工具。'
 
@@ -53,6 +54,8 @@ function searchHitView(hit) {
       scope: row.scope,
       key: row.key,
       kind: row.kind,
+      memoryClass: row.memoryClass,
+      evidence: row.evidence,
       value: value.slice(0, 400),
       truncated: value.length > 400,
       textLength: value.length,
@@ -172,7 +175,12 @@ const tools = () => [
       // BV-07：把"这次索引有没有把内容发出去"直接放进**这次调用的返回值**里 ——
       // 让 agent 不必先想到去查 memory_status 才知道文件分块是否离开了本机。
       const st = mem().embeddingStatus()
-      return { ...r, embed: st.embed, embedEndpoint: st.embedEndpoint, privacyNote: st.note }
+      return {
+        ...r,
+        embed: mem().embed.label,
+        embedEndpoint: st.workspaceEmbedEndpoint,
+        privacyNote: 'workspace file chunks use ' + st.workspaceEmbedEndpoint + '; semantic memories use ' + st.memoryEmbedEndpoint,
+      }
     },
   }),
   defineTool({
@@ -230,6 +238,7 @@ const tools = () => [
         domain: args.domain,
         scope: args.scope,
         kind: args.kind,
+        memoryClass: args.memoryClass,
         pathPrefix: args.pathPrefix,
         rootDir: args.rootDir,
         language: args.language,
@@ -239,7 +248,7 @@ const tools = () => [
         mmrLambda: args.mmrLambda,
       })
       return {
-        embed: mem().embed.label,
+        embed: mem().embeddingStatus().embed,
         mode: effectiveMode,
         requestedMode,
         fallbackReason: fallbackReason ?? null,
@@ -258,7 +267,8 @@ const tools = () => [
         type: 'object', additionalProperties: true,
         properties: {
           saved: { type: 'boolean' }, key: { type: 'string' }, error: { type: 'string' },
-          id: { type: 'string' }, kind: { type: 'string' }, scope: { type: 'string' },
+          id: { type: 'string' }, kind: { type: 'string' }, memoryClass: { type: 'string' }, scope: { type: 'string' },
+          hasVector: { type: 'boolean' },
           expiresAt: { type: 'string' },
           potentialConflicts: { type: 'array', items: { type: 'object', additionalProperties: true } },
           supersededIds: { type: 'array', items: { type: 'string' } },
@@ -267,7 +277,8 @@ const tools = () => [
       render: (_args, value) => {
         if (value.unknown) return [{ type: 'text', text: '保存结果未知，请先 recall 核对，未自动重试。' }]
         if (!value.saved) return [{ type: 'text', text: '保存被拒绝：' + value.error }]
-        const lines = ['已记住：' + value.key + (value.kind ? '（' + value.kind + '）' : '')]
+        const lines = ['已记住：' + value.key + (value.kind ? '（' + value.kind + '）' : '') + (value.memoryClass ? ' [' + value.memoryClass + ']' : '')]
+        if (value.memoryClass === 'semantic' && !value.hasVector) lines.push('已写入 SQLite，已加入向量队列。默认使用本地全文检索。')
         if (value.scope) lines.push('scope=' + value.scope + (value.expiresAt ? '  expiresAt=' + value.expiresAt : '  （永不过期）'))
         if (value.supersededIds && value.supersededIds.length) {
           lines.push('已取代 ' + value.supersededIds.length + ' 条旧版本（memory_recall(includeHistory=true) 可回溯）')
@@ -287,7 +298,9 @@ const tools = () => [
       try {
         const row = await mem().rememberAsync(args.key, args.value, args.scope || 'global', {
           kind: args.kind,
+          memoryClass: args.memoryClass,
           reason: args.reason,
+          evidence: args.evidence,
           ttlDays: args.ttlDays,
           importance: args.importance,
           confidence: args.confidence,
@@ -394,12 +407,15 @@ const tools = () => [
           chunks: { type: 'integer' }, kvEntries: { type: 'integer' },
           files: { type: 'integer' }, expired: { type: 'integer' },
           byKind: { type: 'object', additionalProperties: true },
+          byMemoryClass: { type: 'object', additionalProperties: true },
+          pendingSemanticEmbeddings: { type: 'integer' }, failedSemanticEmbeddings: { type: 'integer' }, blockedSemanticEmbeddings: { type: 'integer' },
           byStatus: { type: 'object', additionalProperties: true },
           storageEngine: { type: 'string' },
           vectorStats: { type: 'object', additionalProperties: true },
           memoryVectorStats: { type: 'object', additionalProperties: true },
           dbBytes: { type: 'number' },
           embed: { type: 'string' }, embedEndpoint: { type: 'string' }, note: { type: 'string' },
+          workspaceEmbedEndpoint: { type: 'string' }, memoryEmbedEndpoint: { type: 'string' },
           project: { type: 'string' }, dataDir: { type: 'string' },
           timing: { type: 'object', additionalProperties: true },
         },
@@ -418,6 +434,7 @@ const tools = () => [
         const head = `记忆库：${value.chunks} 分块 / ${value.files ?? '?'} 个文件 / ${value.kvEntries} 条记忆（${value.embed}，embedding=${ep || '**判不了（本工具没回报该字段）**'}）` +
           `\n存储引擎：${value.storageEngine || '未知'}；数据库 ${value.dbBytes != null ? Math.round(value.dbBytes / 1024) + 'KB' : '?'}` +
           (value.byKind ? `\n类型：${JSON.stringify(value.byKind)}；已过期 ${value.expired}` : '') +
+          (value.byMemoryClass ? `\n记忆层：${JSON.stringify(value.byMemoryClass)}；语义向量待处理 ${value.pendingSemanticEmbeddings ?? 0}；已阻止向量化 ${value.blockedSemanticEmbeddings ?? 0}` : '') +
           (value.byStatus ? `\n状态：${JSON.stringify(value.byStatus)}` : '') +
           (value.vectorStats ? `\n工作区向量：${value.vectorStats.count ?? '?'} 条 / ${value.vectorStats.dim || 0} 维` : '') +
           (value.memoryVectorStats ? `\n记忆向量：${value.memoryVectorStats.count ?? '?'} 条 / ${value.memoryVectorStats.dim || 0} 维` : '')
@@ -425,13 +442,17 @@ const tools = () => [
           return [{ type: 'text', text: head + `\n⚠ **无法判断 embedding 有没有出本机**（工具没回报 embedEndpoint）。` +
             `\n**不要向用户承诺"数据不外传"**；要判断请直接看 \`memory.status().embedEndpoint\`，或检查有没有配 API key。` }]
         }
+        const workspaceEndpoint = value.workspaceEmbedEndpoint || 'unknown'
+        const memoryEndpoint = value.memoryEmbedEndpoint || ep
         return [{
           type: 'text',
           text: head +
-            (String(ep).startsWith('remote')
-              ? `\n⚠ **索引内容会发到远程 API**（${ep}）：文件分块与查询会离开本机。` +
-                `\n**不要向用户承诺"数据不外传"。** 想改成纯本地请取消 API key（自动降级为本地 bigram 检索）。`
-              : `\n（embedding 在本机完成：内容未离开本机）`) +
+            (String(workspaceEndpoint).startsWith('remote')
+              ? `\n工作区文件分块和查询会发到 ${workspaceEndpoint}。`
+              : `\n工作区文件分块留在本机（${workspaceEndpoint}）。`) +
+            (String(memoryEndpoint).startsWith('remote')
+              ? `\n语义记忆摘要和记忆检索 query 会发到 ${memoryEndpoint}。`
+              : `\n语义记忆使用本地检索（${memoryEndpoint}）。`) +
             (value.note ? `\n（${value.note}）` : ''),
         }]
       },
@@ -445,6 +466,10 @@ const tools = () => [
         files: s.files,
         kvEntries: s.kvEntries,
         byKind: s.byKind,
+        byMemoryClass: s.byMemoryClass,
+        pendingSemanticEmbeddings: s.pendingSemanticEmbeddings,
+        failedSemanticEmbeddings: s.failedSemanticEmbeddings,
+        blockedSemanticEmbeddings: s.blockedSemanticEmbeddings,
         byStatus: s.byStatus,
         expired: s.expired,
         storageEngine: s.storageEngine,
@@ -453,6 +478,8 @@ const tools = () => [
         dbBytes: s.dbBytes,
         embed: s.embed,
         embedEndpoint: s.embedEndpoint,
+        workspaceEmbedEndpoint: s.workspaceEmbedEndpoint,
+        memoryEmbedEndpoint: s.memoryEmbedEndpoint,
         note: s.note,
         project: s.project,
         dataDir: s.dataDir,
@@ -477,7 +504,7 @@ const tools = () => [
         const rows = Array.isArray(value.memories) ? value.memories : []
         if (!rows.length) return [{ type: 'text', text: '没有匹配的记忆（可按 scope/kind/tag 放宽条件，或 includeExpired=true）。' }]
         const lines = rows.map((row, i) =>
-          '\n[' + (i + 1) + '] ' + (row.scope || 'global') + '/' + row.key + ' (' + (row.kind || 'fact') + ')' +
+          '\n[' + (i + 1) + '] ' + (row.scope || 'global') + '/' + row.key + ' [' + (row.memoryClass || 'fact') + '] (' + (row.kind || 'fact') + ')' +
           (row.pinned ? ' [pinned]' : '') + (row.expired ? ' [expired]' : '') +
           '  importance=' + row.importance + ' confidence=' + row.confidence +
           (row.expiresAt ? '  expiresAt=' + row.expiresAt : '') +
@@ -490,6 +517,7 @@ const tools = () => [
       const memories = await mem().listMemoriesAsync({
         scope: args.scope,
         kind: args.kind,
+        memoryClass: args.memoryClass,
         tag: args.tag,
         status,
         includeExpired: args.includeExpired === true,
@@ -505,6 +533,8 @@ const tools = () => [
           key: row.key,
           value: row.value,
           kind: row.kind,
+          memoryClass: row.memoryClass,
+          evidence: row.evidence,
           reason: row.reason,
           tags: row.tags,
           importance: row.importance,
@@ -550,6 +580,33 @@ const tools = () => [
         tokenBudget: args.tokenBudget ?? 1200,
         includeGlobal: args.includeGlobal !== false,
       })
+    },
+  }),
+  defineTool({
+    name: 'memory_vectorize_pending',
+    description: dshDescription('memory_vectorize_pending'),
+    parameters: dshParameters('memory_vectorize_pending'),
+    output: {
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: {
+          processed: { type: 'integer' }, failed: { type: 'integer' }, pending: { type: 'integer' },
+          deferred: { type: 'boolean' }, reason: { type: 'string' }, embed: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.deferred
+          ? `语义向量化暂缓：当前使用本地检索。队列保留 ${value.pending ?? 0} 条。只有显式设置 DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=minimax 才会把已保存的语义短记忆发送给 MiniMax。`
+          : `语义向量队列处理完成：新增向量 ${value.processed ?? 0} 条，失败 ${value.failed ?? 0} 条，待处理 ${value.pending ?? 0} 条（${value.embed || 'embedding provider'}）。`,
+      }],
+    },
+    async execute(args) {
+      const result = await mem().processPendingSemanticEmbeddingsAsync({
+        limit: args.limit ?? 50,
+        budgetMs: args.budgetMs ?? 30000,
+      })
+      return { ...result, embed: mem().memoryEmbed.label }
     },
   }),
   defineTool({

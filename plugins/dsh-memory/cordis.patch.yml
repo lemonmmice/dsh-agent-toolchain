@@ -1,0 +1,4 @@
+# Standalone DSH bundle patch for the web profile.
+- insert:
+    - id: dsh-memory
+      name: '@dsh-agent-toolchain/dsh-memory'

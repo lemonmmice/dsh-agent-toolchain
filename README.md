@@ -9,6 +9,8 @@
 
 这是一组插件加一个 MCP 服务。装上之后，编程 Agent 不只会写代码，还能**看到**正在运行的 Windows 桌面程序、**操作**它、**测量**它的性能、**抓下**它发出的网络请求，用这些来确认自己刚改的东西真的生效了。每个插件都是一块独立的积木；合在一起，就把「Agent 写了改动」和「改动确实能用」接上了，检查过程中的构建日志、截图、抓包、dump 都落盘留证。
 
+> **只想使用跨会话记忆？** [安装 dsh-memory](./plugins/dsh-memory/README.md) · [下载 Windows x64 安装包](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz) · 本地检索无需 API Key。
+
 适合谁看：
 
 - **做 .NET / WPF 桌面客户端的开发者**：想让 Claude Code、Cursor、Codex 这类 Agent 能自己编译、点界面、看接口、查卡顿。
@@ -176,7 +178,7 @@ npm run build:terminal-inspector   # dsh-win-terminal-inspector
 - **Jev 辅助的 UI 决策。** `ui_jev` 把脱敏后的 UIA 控件列表发给 Jev，每一步让它从有限的候选里挑一个（最多 `maxSteps` 步），再交给同一个确定性的 UI 执行器和安全门去执行。没有 `allowRemoteData=true` 什么都不发，没有 `allowSideEffects=true` 什么都不执行。Jev 收不到像素，不能生成任意输入，也绕不过授权；见 [docs/jev-ui.md](./docs/jev-ui.md)。
 - **看不到就说「未验证」，不说「通过」。** 工具看不到某样东西时，会报告为未检查，而不是编一个绿色结果：枚举结果为空表示「没读到」，不是「什么都没有」；构建报 0 个错误，和「你的文件被编译了」也不是同一个结论。
 
-## 工具：共 68 个，其中 25 个只读
+## 工具：共 72 个，其中 27 个只读
 
 唯一的事实源是 [`lib/tool-registry.mjs`](./lib/tool-registry.mjs)；两种接入方式（DSH 插件和 MCP）都从它生成，所以不会对不上。**全部工具每个一行、按「你想做什么」分组 → [docs/tools.md](./docs/tools.md)。**
 
@@ -189,13 +191,14 @@ npm run build:terminal-inspector   # dsh-win-terminal-inspector
 | [dsh-postman](./plugins/dsh-postman/README.md) | 宿主里的 Postman 式 HTTP 客户端：从宿主侧发请求（没有浏览器 CORS 限制）、历史记录、带文件夹的集合、环境、断言和变量提取、集合运行器、WebSocket 客户端，以及 `http_request` / `http_collection` 两个 Agent 工具。 |
 | [dsh-perf](./plugins/dsh-perf/README.md) | UI 卡顿测量（窗口消息往返延迟、P50/P95/P99、卡顿事件）、完整 dump 采集 + ClrMD 分析、托管堆统计、GC 根引用链、ETW 采样 / 热点调用栈 / 火焰图和分配折叠、UI 冻结（墙钟时间）分析、按线程/时间窗口/方法分组的离线 CPU 采样拆解。 |
 | [dsh-hang-inspector](./plugins/dsh-hang-inspector/README.md) | 卡死诊断：监测主窗口响应、自动收集证据包（冻结截图、时间线、进程信息、网络 trace 尾部、dump），分析托管线程栈并把卡死位置映射到项目源码。 |
-| [dsh-memory](./plugins/dsh-memory/README.md) | 宿主的长期记忆：SQLite FTS5 + Rust 向量库对工作区做混合检索（向量 + BM25）、五类认知记忆的取代链与审计、按 Token 预算装配工作记忆、两级增量索引与批内清理、保存/索引时 fail-closed 过滤 token 和密钥。 |
+| [dsh-memory](./plugins/dsh-memory/README.md) | 可独立安装的 Windows x64 DSH 记忆插件：SQLite 结构化事实、语义记忆、证据/审计、BM25 与 Rust 向量混合检索，并支持可下载的自包含 release 包。 |
 | [dsh-win-terminal-inspector](./plugins/dsh-win-terminal-inspector/README.md) | 检查常驻 shell 的 Windows 终端（ConPTY）。 |
 | [dsh-jev](./docs/jev-integration.md) | 可选的 TypeSafe Jev 决策层：批量的类型化路由/证据判断，需要显式同意才发送远程数据；只给建议，从不执行它选中的动作。 |
 
 **几个要点**
 
 - **一套工具，所有 Agent 通用**：同样的工具既驱动 DeepSeek Harness 插件，**也**给任何 MCP 客户端用，见 [mcp/](./mcp/README.md)。独立安装时抓包控制、mock、透明拦截和弱网模拟由自带的本机服务承载，复用同一套引擎与路由；原来的 DSH 部署仍使用 DSH 宿主。
+- **单插件可单独下载**：从 [dsh-memory releases](https://github.com/lemonmmice/dsh-agent-toolchain/releases?q=dsh-memory) 下载 Windows x64 `.tgz`，按 [独立安装说明](./plugins/dsh-memory/README.md#standalone-install-windows-x64) 安装；无需克隆 monorepo 或自行编译 Rust 原生模块。
 - **UI 自动化安全优先**：`click`/`setvalue`/`key` 必须显式传 `allowSideEffects=true`；只读操作永远安全。所有操作之上还有一个运维急停开关和一个可选的默认拒绝策略，而且恢复急停故意没有做成 Agent 工具。
 - **测量结果说实话**：性能数据来自真实的窗口消息往返，每份报告都会写明这个方法**看不到**什么；成本表不知道就写「未知」，不编数字；枚举为空报告为「没读到」，绝不说成「什么都没有」。
 - **失败语料库是护城河**：失败路径按固定的 7 类分类自动记录。两种接入方式都会记录构建错误和 `ui_flow` 失败（断言或操作步骤），MCP 这一面还会记录失败的 UI 操作、发不出去的 HTTP 请求、失败的卡死分析，以及 `perf_probe` 抓到的 UI 卡顿。语料库是运行时写的内部存储，没有 Agent 能调用的工具去读写它。见 [docs/failure-corpus.md](./docs/failure-corpus.md)。
@@ -214,10 +217,11 @@ Cursor、Cline 等其他 stdio 客户端用同样的命令。配置细节、进�
 仓库根目录本身也是一个插件（`.claude-plugin/plugin.json`，由 `.claude-plugin/marketplace.json` 列出）。装一次会同时带来三样东西：
 
 - **MCP 服务**：通过 `mcp/launch.mjs` 启动。首次启动时如果缺 `node_modules` 会自动安装 MCP SDK，并从 `~/.dsh-agent-toolchain/env.json` 读取本机配置（用 `DSH_ENV_FILE` 换位置，设为 `none` 关闭；只读字符串类型的 `DSH_*`，从不读 `DSH_CRED_*`）。和 `claude mcp add -e …` 里的 `env` 一样，这个文件会**覆盖**继承来的同名环境变量；
-- **`skills/` 下的五个工作流技能**：UI 自检、接口抓包、性能排查、卡死排查、构建/编译集检查。按需加载，不靠 68 段工具描述来教 Agent 怎么用；
-- **两个钩子**（`hooks/hooks.json`）：
+- **`skills/` 下的五个工作流技能**：UI 自检、接口抓包、性能排查、卡死排查、构建/编译集检查。按需加载，不靠 72 段工具描述来教 Agent 怎么用；
+- **三个钩子**（`hooks/hooks.json`）：
   - `PostToolUse`：写入一个老式项目没列进编译集的 `.cs`/`.vb`/`.fs` 文件时，立刻给出警告（和 `build_compile_check` 一样是静态判断；判断不了的情况不出声）。
   - `SessionStart`：在 .NET 仓库里打几行提示，说明接了什么、**UI/性能工具会作用在哪个进程上**；如果那个目标的源码根不是你当前所在的仓库，会给出警告。
+  - `SessionEnd`：启动后台 worker 向量化当前 agent 已保存的 semantic 记忆；不读取或上传 transcript。
 
 ```bash
 claude plugin marketplace add lemonmmice/dsh-agent-toolchain
@@ -285,7 +289,7 @@ Codex 推荐使用上面的独立安装器：它写入官方支持的 `config.to
 | --- | --- |
 | [ROADMAP.md](./ROADMAP.md) | 公开的三年计划和设计原则 |
 | [docs/architecture.md](./docs/architecture.md) | 各部分怎么组合 |
-| [docs/tools.md](./docs/tools.md) | 全部 68 个工具，每个一行，按用途分组 |
+| [docs/tools.md](./docs/tools.md) | 全部 72 个工具，每个一行，按用途分组 |
 | [docs/prior-art.md](./docs/prior-art.md) | 从哪里学了什么（按包），以及故意没复制什么 |
 | [docs/verify-package.md](./docs/verify-package.md) | 提案：把验证核心拆成独立包，**状态：未实现** |
 | [docs/harness2-integration-design.md](./docs/harness2-integration-design.md) | Harness² 源码评估和 DSH 集成设计 |

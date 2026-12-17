@@ -1,5 +1,5 @@
 {
-  "description": "dsh-agent-toolchain: session context for .NET desktop repos, compile-set check after writing source files.",
+  "description": "dsh-agent-toolchain: session context, compile-set checks and deferred semantic-memory vectorization.",
   "hooks": {
     "SessionStart": [
       {
@@ -13,6 +13,13 @@
         "matcher": "Write|Edit|MultiEdit",
         "hooks": [
           { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/compile-check.mjs\"", "timeout": 15 }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/memory-session-stop.mjs\"", "timeout": 5 }
         ]
       }
     ]

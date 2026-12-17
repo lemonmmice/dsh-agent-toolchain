@@ -14,6 +14,8 @@
     "build:trace-fold": "node scripts/build-trace-fold.mjs",
     "build:perf-analysis": "node scripts/build-perf-analysis.mjs",
     "build:memory-store": "node scripts/build-memory-store.mjs",
+    "package:dsh-memory": "node scripts/package-dsh-memory.mjs",
+    "test:dsh-memory-package": "node scripts/test-dsh-memory-package.mjs",
     "bench:memory-store": "node scripts/bench-memory-store.mjs",
     "test:memory": "node scripts/test-memory-v2.mjs",
     "eval:memory": "node scripts/eval-memory.mjs",

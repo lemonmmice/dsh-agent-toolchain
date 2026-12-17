@@ -10,6 +10,10 @@ Compatibility: see [docs/compatibility.md](./docs/compatibility.md).
 
 ### Added
 
+- **Standalone `@dsh-agent-toolchain/dsh-memory@1.0.0` package** — adds a self-contained DSH bundle archive and Windows x64 release workflow. It includes the native vector module, vendors its shared-module closure, registers the plugin in the web profile, and has a clean-install smoke test. Release builds remap checkout/Cargo paths and omit MSVC PDB references from the shipped binary.
+- **Structured fact and semantic memory classes** — exact facts carry evidence in SQLite and never receive dense vectors; reusable semantic memories have a durable vectorization queue and are loaded alongside facts at session start. Remote embeddings default off, and `memory_vectorize_pending` only sends already-saved semantic text when the MiniMax provider is explicitly selected.
+- **Semantic embedding IPC correlation fix** — process-service request IDs now use a reserved envelope field, so domain IDs such as memory IDs cannot overwrite reply correlation and leave successful vector writes waiting until timeout.
+
 - **`dsh-memory` v1.0: structured index and cognitive memory** — SQLite WAL + FTS5 for
   files/chunks/memories/audit, plus a Rust `CompactVectorStore` (`.dshvec`, f32 or SQ8, CRC32 and
   atomic publish). Indexing is two-level incremental (mtime/config, then content sha256), deleted

@@ -1,0 +1,50 @@
+name: dsh-memory standalone release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['dsh-memory-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify release tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $version = (Get-Content plugins/dsh-memory/package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -ne "dsh-memory-v$version") { throw "Tag must match dsh-memory-v$version" }
+      - name: Install check dependencies
+        shell: pwsh
+        run: |
+          npm ci && npm ci --prefix mcp --omit=dev
+      - name: Build local vector module without machine paths
+        shell: pwsh
+        run: |
+          $env:DSH_MEMORY_STORE_OUTPUT_DIR = 'plugins/dsh-memory/bin/win32-x64'
+          npm run build:memory-store
+      - name: Run memory tests and repository gate
+        shell: pwsh
+        run: |
+          npm run test:memory && npm run check
+      - name: Package and clean-install test
+        shell: pwsh
+        run: |
+          npm run package:dsh-memory && npm run test:dsh-memory-package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsh-memory-win32-x64
+          if-no-files-found: error
+          include-hidden-files: true
+          path: |
+            .dsh-agent-toolchain/dist/dsh-memory-*-win32-x64.tgz
+            .dsh-agent-toolchain/dist/dsh-memory-*-win32-x64.tgz.sha256

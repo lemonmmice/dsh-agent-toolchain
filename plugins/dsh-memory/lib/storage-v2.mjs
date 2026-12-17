@@ -90,7 +90,9 @@ CREATE TABLE IF NOT EXISTS memories(
   expires_at INTEGER,
   valid_from INTEGER NOT NULL,
   valid_to INTEGER,
-  has_vector INTEGER NOT NULL DEFAULT 0
+  has_vector INTEGER NOT NULL DEFAULT 0,
+  memory_class TEXT NOT NULL DEFAULT 'fact',
+  evidence_json TEXT
 );
 CREATE INDEX IF NOT EXISTS memories_scope_key_status ON memories(scope, key, status);
 CREATE INDEX IF NOT EXISTS memories_scope_status_kind ON memories(scope, status, kind);
@@ -113,6 +115,15 @@ CREATE TABLE IF NOT EXISTS memory_audit(
   at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS memory_audit_scope_key_at ON memory_audit(scope, key, at);
+CREATE TABLE IF NOT EXISTS memory_embedding_jobs(
+  memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_embedding_jobs_status_at ON memory_embedding_jobs(status, created_at);
 `;
 
 const CHUNK_FTS_WEIGHTS = "bm25(chunks_fts, 0.0, 0.0, 2.0, 3.0, 1.5, 1.0)";
@@ -218,6 +229,8 @@ function memoryRow(row) {
     supersedesId: row.supersedes_id ?? null,
     supersededById: row.superseded_by_id ?? null,
     source: parseJson(row.source_json, null),
+    memoryClass: row.memory_class === "semantic" ? "semantic" : "fact",
+    evidence: parseJson(row.evidence_json, null),
     accessCount: finiteNumber(row.access_count, 0),
     lastAccessedAt: row.last_accessed_at ?? null,
     createdAt: row.created_at,
@@ -247,7 +260,13 @@ export class MemoryStorageV2 {
     try {
       this.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON;");
       this.db.exec(SCHEMA_SQL);
-      this.db.prepare("INSERT INTO schema_meta(key,value) VALUES('schema_version','2') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+      this.db.exec("BEGIN IMMEDIATE");
+      this._ensureColumn("memories", "memory_class", "TEXT NOT NULL DEFAULT 'fact'");
+      this._ensureColumn("memories", "evidence_json", "TEXT");
+      this.db.exec("CREATE INDEX IF NOT EXISTS memories_scope_class_status ON memories(scope, memory_class, status)");
+      this._migrateMemoryClassification();
+      this.db.prepare("INSERT INTO schema_meta(key,value) VALUES('schema_version','3') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+      this.db.exec("COMMIT");
     } catch (error) {
       this.db.close();
       throw error;
@@ -256,6 +275,30 @@ export class MemoryStorageV2 {
     const vectorsDir = path.join(this.dataDir, "vectors");
     this.workspaceVectors = new CompactVectorStore(vectorsDir, project, { quantized: this.quantized });
     this.memoryVectors = new CompactVectorStore(vectorsDir, "_memories", { quantized: this.quantized });
+  }
+
+  _ensureColumn(table, column, definition) {
+    const columns = this.db.prepare("PRAGMA table_info(" + table + ")").all();
+    if (!columns.some((row) => row.name === column)) {
+      this.db.exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+    }
+  }
+
+  _migrateMemoryClassification() {
+    const applied = this.db.prepare("SELECT value FROM schema_meta WHERE key='memory_class_migration_v1'").get();
+    if (applied) return;
+    const now = Date.now();
+    this.db.prepare(`
+        UPDATE memories
+        SET memory_class = CASE WHEN kind IN ('convention', 'procedural') THEN 'semantic' ELSE 'fact' END
+      `).run();
+      this.db.prepare(`
+        INSERT OR IGNORE INTO memory_embedding_jobs(memory_id,status,created_at,updated_at)
+        SELECT id,'pending',?,? FROM memories
+        WHERE memory_class='semantic' AND status='active' AND has_vector=0
+      `).run(now, now);
+      this.db.prepare("INSERT INTO schema_meta(key,value) VALUES('memory_class_migration_v1',?)").run(JSON.stringify({ at: now }));
+
   }
 
   _assertOpen() {
@@ -561,7 +604,7 @@ export class MemoryStorageV2 {
   saveMemory({
     scope = "global", key, value, kind = "fact", reason = "", tags = [], importance = 0.5,
     confidence = 0.8, pinned = false, expiresAt = null, source = null, supersedesId = null,
-    denseVector = null, now = Date.now(),
+    memoryClass = null, evidence = null, denseVector = null, now = Date.now(),
   } = {}) {
     this._assertOpen();
     const scopeText = String(scope || "global");
@@ -572,9 +615,19 @@ export class MemoryStorageV2 {
     const tagList = Array.isArray(tags) ? [...new Set(tags.filter((tag) => typeof tag === "string"))] : [];
     const nowMs = finiteNumber(now, Date.now());
     const expires = timestamp(expiresAt);
-    const vector = denseVector == null ? null : vectorArray(denseVector, "denseVector");
+    const normalizedKind = String(kind || "fact");
+    const normalizedClass = memoryClass == null
+      ? (normalizedKind === "convention" || normalizedKind === "procedural" ? "semantic" : "fact")
+      : String(memoryClass);
+    if (!new Set(["fact", "semantic"]).has(normalizedClass)) {
+      throw new TypeError("memoryClass must be fact or semantic");
+    }
+    const vector = normalizedClass === "semantic" && denseVector != null
+      ? vectorArray(denseVector, "denseVector")
+      : null;
     const newId = "mem_" + randomUUID();
     const sourceJson = source == null ? null : jsonText(source, null);
+    const evidenceJson = evidence == null ? null : jsonText(evidence, null);
     const importanceValue = finiteNumber(importance, 0.5);
     const confidenceValue = finiteNumber(confidence, 0.8);
 
@@ -597,6 +650,8 @@ export class MemoryStorageV2 {
         this.db.prepare(
           "UPDATE memories SET status='superseded', superseded_by_id=?, valid_to=?, updated_at=? WHERE id=? AND status='active'",
         ).run(newId, nowMs, nowMs, row.id);
+        this.db.prepare("UPDATE memory_embedding_jobs SET status='cancelled',updated_at=? WHERE memory_id=? AND status='pending'")
+          .run(nowMs, row.id);
         this._deleteFts([row.id], "memories_fts");
         this.db.prepare(
           "INSERT INTO memory_audit(memory_id,scope,key,action,detail_json,at) VALUES(?,?,?,?,?,?)",
@@ -607,25 +662,33 @@ export class MemoryStorageV2 {
         INSERT INTO memories(
           id,scope,key,value,kind,reason,tags_json,importance,confidence,pinned,status,
           supersedes_id,superseded_by_id,source_json,access_count,last_accessed_at,
-          created_at,updated_at,expires_at,valid_from,valid_to,has_vector
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          created_at,updated_at,expires_at,valid_from,valid_to,has_vector,memory_class,evidence_json
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       `).run(
-        newId, scopeText, keyText, valueText, String(kind || "fact"), reasonText, jsonText(tagList, []),
+        newId, scopeText, keyText, valueText, normalizedKind, reasonText, jsonText(tagList, []),
         importanceValue, confidenceValue, pinned ? 1 : 0, "active", previousId, null, sourceJson,
-        0, null, nowMs, nowMs, expires, nowMs, null, vector ? 1 : 0,
+        0, null, nowMs, nowMs, expires, nowMs, null, vector ? 1 : 0, normalizedClass, evidenceJson,
       );
 
+      if (normalizedClass === "semantic" && !vector) {
+        this.db.prepare(`
+          INSERT INTO memory_embedding_jobs(memory_id,status,attempts,last_error,created_at,updated_at)
+          VALUES(?,'pending',0,NULL,?,?)
+        `).run(newId, nowMs, nowMs);
+      }
+
       const memory = {
-        id: newId, scope: scopeText, key: keyText, value: valueText, kind: String(kind || "fact"),
+        id: newId, scope: scopeText, key: keyText, value: valueText, kind: normalizedKind,
         reason: reasonText, tags: tagList, importance: importanceValue, confidence: confidenceValue,
         pinned: Boolean(pinned), status: "active", supersedesId: previousId, supersededById: null,
-        source: source ?? null, accessCount: 0, lastAccessedAt: null, createdAt: nowMs, updatedAt: nowMs,
+        source: source ?? null, memoryClass: normalizedClass, evidence: evidence ?? null,
+        accessCount: 0, lastAccessedAt: null, createdAt: nowMs, updatedAt: nowMs,
         expiresAt: expires, validFrom: nowMs, validTo: null, hasVector: Boolean(vector),
       };
       this._insertMemoryFts(memory);
       this.db.prepare(
         "INSERT INTO memory_audit(memory_id,scope,key,action,detail_json,at) VALUES(?,?,?,?,?,?)",
-      ).run(newId, scopeText, keyText, "save", jsonText({ kind: memory.kind, supersedesId: previousId }, null), nowMs);
+      ).run(newId, scopeText, keyText, "save", jsonText({ kind: memory.kind, memoryClass: normalizedClass, supersedesId: previousId }, null), nowMs);
     });
 
     if (previous.length) this.memoryVectors.removeIds(previous.map((row) => row.id));
@@ -669,6 +732,60 @@ export class MemoryStorageV2 {
     return memoryRow(this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id));
   }
 
+  listPendingSemanticEmbeddings({ limit = 20 } = {}) {
+    this._assertOpen();
+    const boundedLimit = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 20)));
+    return this.db.prepare(`
+      SELECT m.id,m.scope,m.key,m.value,m.reason,m.tags_json,j.attempts
+      FROM memory_embedding_jobs j
+      JOIN memories m ON m.id=j.memory_id
+      WHERE j.status='pending' AND m.status='active' AND m.memory_class='semantic' AND m.has_vector=0 AND (m.expires_at IS NULL OR m.expires_at>?)
+      ORDER BY j.created_at ASC,m.id ASC
+      LIMIT ?
+    `).all(Date.now(), boundedLimit).map((row) => ({
+      id: row.id,
+      scope: row.scope,
+      key: row.key,
+      value: row.value,
+      reason: row.reason,
+      tags: parseJson(row.tags_json, []).filter((tag) => typeof tag === "string"),
+      attempts: finiteNumber(row.attempts, 0),
+    }));
+  }
+
+  completeSemanticEmbedding(id, denseVector, now = Date.now()) {
+    this._assertOpen();
+    const vector = vectorArray(denseVector, "denseVector");
+    const memoryId = String(id ?? "");
+    if (!memoryId) throw new TypeError("id is required");
+    // Another worker may have completed the same item while embedding ran.
+    return this._transaction(() => {
+      const eligible = this.db.prepare(`
+        SELECT 1 FROM memories m JOIN memory_embedding_jobs j ON j.memory_id=m.id
+        WHERE m.id=? AND m.status='active' AND m.memory_class='semantic'
+          AND m.has_vector=0 AND j.status='pending' AND (m.expires_at IS NULL OR m.expires_at>?)
+      `).get(memoryId, now);
+      if (!eligible) return false;
+      this.memoryVectors.upsertBatch([{ id: memoryId, vector }]);
+      this.db.prepare("UPDATE memories SET has_vector=1 WHERE id=?").run(memoryId);
+      this.db.prepare("UPDATE memory_embedding_jobs SET status='done',last_error=NULL,updated_at=? WHERE memory_id=?")
+        .run(now, memoryId);
+      return true;
+    });
+  }
+
+  failSemanticEmbedding(id, error, now = Date.now(), blocked = false) {
+    this._assertOpen();
+    const message = String(error?.message || error || "embedding failed").slice(0, 300);
+    this._transaction(() => {
+      this.db.prepare(`
+        UPDATE memory_embedding_jobs
+        SET attempts=attempts+1,last_error=?,status=CASE WHEN ?=1 OR attempts+1>=5 THEN 'blocked' ELSE 'pending' END,updated_at=?
+        WHERE memory_id=? AND status='pending'
+      `).run(message, blocked ? 1 : 0, finiteNumber(now, Date.now()), String(id ?? ""));
+    });
+  }
+
   /** 按 ID 批量取记忆，返回 Map<id, memory>。 */
   getMemoriesByIds(ids) {
     this._assertOpen();
@@ -684,12 +801,13 @@ export class MemoryStorageV2 {
   }
 
   /** 列出记忆，默认只看 active 且未过期；标签用 SQLite JSON1 精确匹配。 */
-  listMemories({ scope, kind, status = "active", tag, includeExpired = false, limit = 20, offset = 0, now = Date.now() } = {}) {
+  listMemories({ scope, kind, memoryClass, status = "active", tag, includeExpired = false, limit = 20, offset = 0, now = Date.now() } = {}) {
     this._assertOpen();
     const where = [];
     const params = [];
     if (scope != null) { where.push("scope = ?"); params.push(scope); }
     if (kind != null) { where.push("kind = ?"); params.push(kind); }
+    if (memoryClass != null) { where.push("memory_class = ?"); params.push(memoryClass); }
     if (status != null) { where.push("status = ?"); params.push(status); }
     if (tag != null) {
       where.push("EXISTS (SELECT 1 FROM json_each(memories.tags_json) WHERE json_each.value = ?)");
@@ -710,7 +828,7 @@ export class MemoryStorageV2 {
   }
 
   /** 记忆的 FTS5 BM25 检索；key/tags/正文权重分别为 3/2/1。 */
-  searchMemoriesBm25(query, { scope, kind, status = "active", includeExpired = false, limit = 40, now = Date.now() } = {}) {
+  searchMemoriesBm25(query, { scope, kind, memoryClass, status = "active", includeExpired = false, limit = 40, now = Date.now() } = {}) {
     this._assertOpen();
     const match = buildFtsQuery(query);
     if (!match) return [];
@@ -718,6 +836,7 @@ export class MemoryStorageV2 {
     const params = [match];
     if (scope != null) { where.push("m.scope = ?"); params.push(scope); }
     if (kind != null) { where.push("m.kind = ?"); params.push(kind); }
+    if (memoryClass != null) { where.push("m.memory_class = ?"); params.push(memoryClass); }
     if (status != null) { where.push("m.status = ?"); params.push(status); }
     if (!includeExpired) {
       where.push("(m.expires_at IS NULL OR m.expires_at > ?)");
@@ -741,12 +860,13 @@ export class MemoryStorageV2 {
   }
 
   /** 返回符合过滤条件的记忆 ID，供 Rust 向量检索精确前置过滤。 */
-  listEligibleMemoryIds({ scope, kind, status = "active", includeExpired = false, now = Date.now() } = {}) {
+  listEligibleMemoryIds({ scope, kind, memoryClass, status = "active", includeExpired = false, now = Date.now() } = {}) {
     this._assertOpen();
     const where = [];
     const params = [];
     if (scope != null) { where.push("scope = ?"); params.push(scope); }
     if (kind != null) { where.push("kind = ?"); params.push(kind); }
+    if (memoryClass != null) { where.push("memory_class = ?"); params.push(memoryClass); }
     if (status != null) { where.push("status = ?"); params.push(status); }
     if (!includeExpired) {
       where.push("(expires_at IS NULL OR expires_at > ?)");
@@ -786,6 +906,8 @@ export class MemoryStorageV2 {
           this.db.prepare(
             "UPDATE memories SET status='archived', valid_to=?, updated_at=? WHERE id=? AND status='active'",
           ).run(nowMs, nowMs, id);
+          this.db.prepare("UPDATE memory_embedding_jobs SET status='cancelled',updated_at=? WHERE memory_id=? AND status='pending'")
+            .run(nowMs, id);
         }
         this._deleteFts(found, "memories_fts");
         for (const id of found) {
@@ -811,6 +933,8 @@ export class MemoryStorageV2 {
       this.db.prepare(
         "UPDATE memories SET status=?, superseded_by_id=?, valid_to=?, updated_at=? WHERE id=?",
       ).run(String(status || "archived"), supersededById, nowMs, nowMs, id);
+      this.db.prepare("UPDATE memory_embedding_jobs SET status='cancelled',updated_at=? WHERE memory_id=? AND status='pending'")
+        .run(nowMs, id);
       this._deleteFts([id], "memories_fts");
       this.db.prepare(
         "INSERT INTO memory_audit(memory_id,scope,key,action,detail_json,at) VALUES(?,?,?,?,?,?)",
@@ -898,20 +1022,27 @@ export class MemoryStorageV2 {
         const tags = Array.isArray(row.tags) ? row.tags.filter((tag) => typeof tag === "string") : [];
         const reason = String(row.reason ?? "");
         const kind = String(row.kind ?? "fact");
+        const memoryClass = kind === "convention" || kind === "procedural" ? "semantic" : "fact";
         const sourceJson = row.source == null ? null : jsonText(row.source, null);
         this.db.prepare(`
           INSERT OR IGNORE INTO memories(
             id,scope,key,value,kind,reason,tags_json,importance,confidence,pinned,status,
             supersedes_id,superseded_by_id,source_json,access_count,last_accessed_at,
-            created_at,updated_at,expires_at,valid_from,valid_to,has_vector
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            created_at,updated_at,expires_at,valid_from,valid_to,has_vector,memory_class
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         `).run(
           id, scope, key, value, kind, reason, jsonText(tags, []),
           finiteNumber(row.importance, 0.5), finiteNumber(row.confidence, 0.8), row.pinned ? 1 : 0,
-          "active", null, null, sourceJson, 0, null, created, created, expires, created, null, 0,
+          "active", null, null, sourceJson, 0, null, created, created, expires, created, null, 0, memoryClass,
         );
+        if (memoryClass === "semantic") {
+          this.db.prepare(`
+            INSERT OR IGNORE INTO memory_embedding_jobs(memory_id,status,attempts,last_error,created_at,updated_at)
+            VALUES(?,'pending',0,NULL,?,?)
+          `).run(id, now, now);
+        }
         const memory = {
-          id, scope, key, value, kind, reason, tags,
+          id, scope, key, value, kind, reason, tags, memoryClass,
           importance: finiteNumber(row.importance, 0.5), confidence: finiteNumber(row.confidence, 0.8),
         };
         const exists = this.db.prepare("SELECT id FROM memories_fts WHERE id = ?").get(id);
@@ -937,6 +1068,21 @@ export class MemoryStorageV2 {
     for (const row of this.db.prepare("SELECT kind,COUNT(*) AS count FROM memories WHERE status = 'active' GROUP BY kind").all()) {
       byKind[row.kind] = Number(row.count);
     }
+    const byMemoryClass = { fact: 0, semantic: 0 };
+    for (const row of this.db.prepare("SELECT memory_class,COUNT(*) AS count FROM memories WHERE status = 'active' GROUP BY memory_class").all()) {
+      byMemoryClass[row.memory_class] = Number(row.count);
+    }
+    const pendingSemanticEmbeddings = Number(this.db.prepare(`
+      SELECT COUNT(*) AS count FROM memory_embedding_jobs j
+      JOIN memories m ON m.id=j.memory_id
+      WHERE j.status='pending' AND m.status='active' AND m.memory_class='semantic' AND m.has_vector=0 AND (m.expires_at IS NULL OR m.expires_at>?)
+    `).get(now).count);
+    const failedSemanticEmbeddings = Number(this.db.prepare(
+      "SELECT COUNT(*) AS count FROM memory_embedding_jobs WHERE status='pending' AND attempts>0",
+    ).get().count);
+    const blockedSemanticEmbeddings = Number(this.db.prepare(
+      "SELECT COUNT(*) AS count FROM memory_embedding_jobs WHERE status='blocked'",
+    ).get().count);
     const byStatus = {};
     for (const row of this.db.prepare("SELECT status,COUNT(*) AS count FROM memories GROUP BY status").all()) {
       byStatus[row.status] = Number(row.count);
@@ -951,6 +1097,10 @@ export class MemoryStorageV2 {
       files,
       kvEntries,
       byKind,
+      byMemoryClass,
+      pendingSemanticEmbeddings,
+      failedSemanticEmbeddings,
+      blockedSemanticEmbeddings,
       byStatus,
       expired,
       vectorStats: this.workspaceVectors.stats(),
