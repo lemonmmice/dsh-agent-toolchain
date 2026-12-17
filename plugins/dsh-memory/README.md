@@ -4,6 +4,8 @@
 
 [Download Windows x64](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz) · [SHA-256](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz.sha256) · [中文快速上手](#中文快速上手) · [Architecture](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-architecture.md)
 
+[Why a successful write timed out](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-debugging.md) · [中文排障实录](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-debugging.zh.md)
+
 **Watch the demos** · [01 Debug](#debug-demo) · [02 Search](#search-demo) · [03 History](#history-demo) · [Run the examples](#replay)
 
 <a id="debug-demo"></a>
