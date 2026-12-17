@@ -4,6 +4,10 @@
 
 [Download Windows x64](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz) · [SHA-256](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz.sha256) · [中文快速上手](#中文快速上手) · [Architecture](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-architecture.md)
 
+![One process saves an IPC bug and a lesson. A fresh process retrieves both with the original evidence.](https://raw.githubusercontent.com/lemonmmice/dsh-agent-toolchain/main/plugins/dsh-memory/demo.gif)
+
+**Two processes, one local database.** This animation illustrates [a runnable example](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/scripts/demo-memory.mjs) with synthetic data. After building the native module, run `node scripts/demo-memory.mjs` from the repository root. The second process receives only the temporary store path and uses the same project scope.
+
 ## Standalone install (Windows x64)
 
 Use **Node.js 24 x64** and DeepSeek Harness (tested on DSH `0.3.0-rc.2`). The archive includes the native vector module. No checkout, Rust toolchain or cloud account required.

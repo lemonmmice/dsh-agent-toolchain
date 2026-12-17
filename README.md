@@ -11,6 +11,10 @@
 
 > **只想使用跨会话记忆？** [安装 dsh-memory](./plugins/dsh-memory/README.md) · [下载 Windows x64 安装包](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz) · 本地检索无需 API Key。
 
+[![dsh-memory 跨会话演示。第一个进程保存超时根因和证据，第二个进程按项目找回事实与经验。](./plugins/dsh-memory/demo.gif)](./plugins/dsh-memory/README.md)
+
+[复跑这段演示](./scripts/demo-memory.mjs) · 两个独立进程共用临时 SQLite 数据库，全程使用本地检索。
+
 适合谁看：
 
 - **做 .NET / WPF 桌面客户端的开发者**：想让 Claude Code、Cursor、Codex 这类 Agent 能自己编译、点界面、看接口、查卡顿。
