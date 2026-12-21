@@ -8,15 +8,31 @@
 
 [Why a successful write timed out](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-debugging.md) · [中文排障实录](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-debugging.zh.md)
 
-**Watch the demos** · [01 Debug](#debug-demo) · [02 Search](#search-demo) · [03 History](#history-demo) · [Run the examples](#replay)
+**Watch the demos** · [00 Real AI Session (3 days later)](#real-session-demo) · [01 Debug](#debug-demo) · [02 Search](#search-demo) · [03 History](#history-demo) · [Run the examples](#replay)
+
+<a id="real-session-demo"></a>
+
+### 00 · Real AI Session: Remembering a Bug Fixed 3 Days Ago / 真实双会话：AI 如何在新会话记住 3 天前修过的 Bug
+
+Two real, independent DeepSeek Harness (`dsh 0.3.0-rc.2` + `dsh-memory 1.1.0`) sessions share only an isolated local SQLite store (`mode=bm25`, zero API key):
+
+- **Day 1 (`Session #1`)**: The agent fixes a "write succeeded yet timed out" bug in `src/envelope.js`, verifies `npm test` passes, and calls `memory_save` to store the verified fact (with evidence `Expected 42, received "record-7"`) plus a reusable convention. Session #1 then exits and the Day 1 directory is removed.
+- **Day 4 (`Session #2`, +3 days, 0 chat history)**: In a brand-new directory containing only a newly written `src/batch-envelope.js`, the developer asks if the new file hits the old timeout pitfall — without mentioning `dsh-memory` or repeating the root cause. The agent autonomously calls `memory_search` (`score=0.9761`, `activation=0.9316`), recalls the 3-day-old root cause and evidence, reproduces the failure with `(42, "record-7")`, and pinpoints lines 3 and 8 with the exact fix.
+
+![Real two-session dsh-memory demo: Session 1 fixes and saves a bug; 3 days later in a fresh session with no chat history or old files, the AI autonomously recalls the root cause from local SQLite and catches the same bug in new code.](https://raw.githubusercontent.com/lemonmmice/dsh-agent-toolchain/main/plugins/dsh-memory/demo-real-session.gif)
+
+*All session IDs, tool calls, diffs, retrieval scores, and AI replies come directly from a live two-session run (with Day 1 SQLite timestamps shifted back 3 days to simulate multi-day elapsed time). See the [4-panel storyboard](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/media/dsh-memory-real-session.png) or reproduce with [`scripts/demo-memory-real-session.mjs`](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/scripts/demo-memory-real-session.mjs).*
 
 <a id="debug-demo"></a>
 
-### 01 · Why did the write time out? / 跨会话排障
+<details>
+<summary><strong>01 · Concept walkthrough: Why did the write time out? / 跨会话排障原理图解</strong></summary>
 
 The caller expected `42` and received `record-7`. Watch the agent save the cause and lesson, then recover both in a new process.
 
 ![A payload replaces the request ID. A new process retrieves the verified cause, evidence and reusable lesson from SQLite.](https://raw.githubusercontent.com/lemonmmice/dsh-agent-toolchain/main/plugins/dsh-memory/demo.gif)
+
+</details>
 
 <a id="search-demo"></a>
 

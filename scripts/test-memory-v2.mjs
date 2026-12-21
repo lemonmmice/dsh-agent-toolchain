@@ -21,7 +21,7 @@ import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
 import { createHash } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { register } from 'node:module'
@@ -1863,6 +1863,58 @@ async function testToolContract() {
   const vectorizeDeferredText = vectorizeTool.output.render({}, { deferred: true, pending: 3 })[0].text
   ok(vectorizeDeferredText.includes('语义向量化暂缓：当前使用纯本地 FTS5 检索（可选队列保留 3 条）。如需建立语义向量，可设置 DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=ollama（本机模型，零外发）、minimax 或 openai-compatible 后重跑本工具。'),
     'plugin: memory_vectorize_pending deferred 渲染本机 ollama 提示', vectorizeDeferredText)
+
+  // 9b3 DSH 运行时输出 schema 契约：顶层可选字段为 null 时自动剔除，避免严格校验拒收
+  const runtimeDir = path.join(tempRoot, 'plugin-runtime-schema')
+  const runtimeHome = path.join(runtimeDir, 'home')
+  fs.mkdirSync(runtimeHome, { recursive: true })
+  const schemaProbeFile = path.join(stubDir, 'schema-probe.mjs')
+  fs.writeFileSync(schemaProbeFile, [
+    "import { register } from 'node:module'",
+    `register(${JSON.stringify(pathToFileURL(loaderFile).href)})`,
+    `const plugin = await import(${JSON.stringify(pathToFileURL(path.join(repoRoot, 'plugins', 'dsh-memory', 'index.js')).href)})`,
+    'const tools = new Map()',
+    'plugin.apply({ effect: (fn) => { fn(); return () => {} }, tools: { register: (t) => { tools.set(t.name, t); return () => {} } }, systemPrompt: { section: () => () => {} } })',
+    'function assertNoNullSchemaMismatch(name, result) {',
+    '  const props = tools.get(name)?.output?.schema?.properties || {}',
+    '  for (const [k, def] of Object.entries(props)) {',
+    '    if (Object.prototype.hasOwnProperty.call(result, k) && result[k] === null && def?.type) {',
+    "      throw new Error(name + ' returned null for typed output field: ' + k)",
+    '    }',
+    '  }',
+    '}',
+    "const saved = await tools.get('memory_save').execute({ key: 'perm-fact', value: '永不过期的根因事实', scope: 'schema-test', kind: 'fact', memoryClass: 'fact', ttlDays: 0, evidence: 'unit test' })",
+    "assertNoNullSchemaMismatch('memory_save', saved)",
+    "if (!saved.saved || Object.prototype.hasOwnProperty.call(saved, 'expiresAt')) throw new Error('memory_save unexpected output: ' + JSON.stringify(saved))",
+    "const recalled = await tools.get('memory_recall').execute({ key: 'perm-fact', scope: 'schema-test' })",
+    "assertNoNullSchemaMismatch('memory_recall', recalled)",
+    "const searched = await tools.get('memory_search').execute({ query: '根因事实', scope: 'schema-test', domain: 'memory' })",
+    "assertNoNullSchemaMismatch('memory_search', searched)",
+    "const status = await tools.get('memory_status').execute({})",
+    "assertNoNullSchemaMismatch('memory_status', status)",
+    "const consolidated = await tools.get('memory_consolidate').execute({ dryRun: true })",
+    "assertNoNullSchemaMismatch('memory_consolidate', consolidated)",
+    "console.log('SCHEMA_CONTRACT_OK')",
+    'process.exit(0)',
+  ].join('\n'), 'utf8')
+  const schemaProbe = spawnSync(process.execPath, [schemaProbeFile], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      DSH_HOME: runtimeHome,
+      DSH_MEMORY_DIR: runtimeDir,
+      DSH_MEMORY_EMBED_PROVIDER: 'bigram',
+      DSH_MEMORY_SEMANTIC_EMBED_PROVIDER: 'bigram',
+      DSH_NO_ENV_FALLBACK: '1',
+    },
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 30000,
+  })
+  await sleep(300)
+  ok(schemaProbe.status === 0 && schemaProbe.stdout.includes('SCHEMA_CONTRACT_OK'),
+    'plugin: memory_save/recall/search/status/consolidate 输出不返回违反 schema 的 null 字段',
+    schemaProbe.stderr || schemaProbe.stdout)
 
   // 9c MCP：真实拉起 stdio server，实调 10 个 memory_* 工具
   await testMcpContract()

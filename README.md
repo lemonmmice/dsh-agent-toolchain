@@ -17,11 +17,13 @@
 >
 > [安装说明](./plugins/dsh-memory/README.md) · [下载 Windows x64 v1.1.0](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.1.0/dsh-memory-1.1.0-win32-x64.tgz) · 默认纯本地 FTS5，支持本机 Ollama 零外发向量检索，可选 Qdrant 后端。
 
-[![dsh-memory 跨会话演示。第一个进程保存超时根因和证据，第二个进程按项目找回事实与经验。](./plugins/dsh-memory/demo.gif)](./plugins/dsh-memory/README.md)
+[![dsh-memory 真实双会话效果演示：3 天前修复写入超时 Bug 并存入本地 SQLite；3 天后在全新会话和独立目录中，AI 无需提醒自主召回根因与实测证据，直接抓出新代码的同类隐患。](./plugins/dsh-memory/demo-real-session.gif)](./plugins/dsh-memory/README.md)
+
+> 上图基于真实 `dsh 0.3.0-rc.2 + dsh-memory 1.1.0` 双会话实录制作（隔离本地 SQLite，演示中将 Day 1 记录时间戳回拨 3 天并移除旧目录，Session 2 零历史对话自主调用 `memory_search` 命中 `score=0.9761`）。可查看[四格静态分镜](./docs/media/dsh-memory-real-session.png)或运行 [scripts/demo-memory-real-session.mjs](./scripts/demo-memory-real-session.mjs) 复现。
 
 如果这个插件帮你省下了跨会话重复排障的时间，欢迎给仓库点一颗 Star 或提 Issue 反馈使用场景。
 
-**更多动图**　[从搜索结果定位代码](./plugins/dsh-memory/README.md#search-demo) · [跟踪规则变更与归档](./plugins/dsh-memory/README.md#history-demo) · [复跑全部示例](./scripts/demo-memory.mjs)
+**更多动图**　[排障原理图解](./plugins/dsh-memory/README.md#debug-demo) · [从搜索结果定位代码](./plugins/dsh-memory/README.md#search-demo) · [跟踪规则变更与归档](./plugins/dsh-memory/README.md#history-demo) · [复跑本地示例](./scripts/demo-memory.mjs)
 
 适合谁看：
 

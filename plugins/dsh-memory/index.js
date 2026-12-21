@@ -5,7 +5,23 @@
  */
 import { defineTool as sdkDefineTool } from '@deepseek-ai/dsh-tools'
 import { wrapTaskDefinition } from '../../lib/task-tool-support.mjs'
-const defineTool = definition => sdkDefineTool(wrapTaskDefinition(definition))
+/** 剔除顶层 null/undefined 字段，避免 DSH 输出 schema 对可选字段拒收 null。 */
+function omitNullFields(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+  return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== null && field !== undefined))
+}
+
+const defineTool = definition => {
+  const wrapped = wrapTaskDefinition(definition)
+  if (typeof wrapped.execute !== 'function') return sdkDefineTool(wrapped)
+  const execute = wrapped.execute
+  return sdkDefineTool({
+    ...wrapped,
+    async execute(args, extra) {
+      return omitNullFields(await execute(args, extra))
+    },
+  })
+}
 import { DshMemory } from './lib/memory.mjs'
 import { buildProducer } from '../../lib/failure-provenance.mjs'
 // W1：描述/参数结构收进单一真源 lib/tool-registry.mjs（名字仍字面量留在各 defineTool 的 name）。
