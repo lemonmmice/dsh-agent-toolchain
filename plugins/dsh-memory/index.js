@@ -31,7 +31,7 @@ const GUIDANCE =
   '当前 agent 的记忆纪律：确认的事实/根因/修复/验证结果一经确认，就用 memory_save(kind=fact,memoryClass=fact,evidence=...) 立即写 SQLite；' +
   '会话收尾时由当前 agent 回顾本轮已确认内容，只将可复用规律保存为 memoryClass=semantic，不确定推测不存；随后调用 memory_vectorize_pending。' +
   '支持 SessionEnd 的宿主可通过后台任务处理向量。插件只处理已保存 semantic 短记忆的向量，不读取 transcript、不调用 chat 模型。' +
-  '工作区代码索引默认本地 bigram/BM25；语义记忆也默认本地，只有显式设置 DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=minimax 才使用 embo-01；memory_status 会分别显示两条去向。' +
+  '工作区代码索引与语义记忆默认均走纯本地 FTS5/BM25；如需语义向量召回，可设 DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=ollama（连接本机 127.0.0.1:11434 零数据外发）、minimax 或 openai-compatible；向量存储默认本地 .dshvec，可选 DSH_MEMORY_VECTOR_BACKEND=qdrant。' +
   '卫生保证：memory_save 与 index 都对 token/密钥等敏感字符串做 fail-closed 拦截；软删除/归档保留历史与审计。' +
   '用户提到「记住这个约定 / 查一下项目里怎么做的 / 帮我记住 / 整理一下记忆」等需要跨会话记忆的场景时，优先使用这些工具。'
 
@@ -409,6 +409,7 @@ const tools = () => [
           byKind: { type: 'object', additionalProperties: true },
           byMemoryClass: { type: 'object', additionalProperties: true },
           pendingSemanticEmbeddings: { type: 'integer' }, failedSemanticEmbeddings: { type: 'integer' }, blockedSemanticEmbeddings: { type: 'integer' },
+          semanticVectorState: { type: 'string' }, activePendingSemanticEmbeddings: { type: 'integer' }, semanticVectorNote: { type: 'string' },
           byStatus: { type: 'object', additionalProperties: true },
           storageEngine: { type: 'string' },
           vectorBackend: { type: 'string' },
@@ -436,7 +437,11 @@ const tools = () => [
         const head = `记忆库：${value.chunks} 分块 / ${value.files ?? '?'} 个文件 / ${value.kvEntries} 条记忆（${value.embed}，embedding=${ep || '**判不了（本工具没回报该字段）**'}）` +
           `\n存储引擎：${value.storageEngine || '未知'}；数据库 ${value.dbBytes != null ? Math.round(value.dbBytes / 1024) + 'KB' : '?'}` +
           (value.byKind ? `\n类型：${JSON.stringify(value.byKind)}；已过期 ${value.expired}` : '') +
-          (value.byMemoryClass ? `\n记忆层：${JSON.stringify(value.byMemoryClass)}；语义向量待处理 ${value.pendingSemanticEmbeddings ?? 0}；已阻止向量化 ${value.blockedSemanticEmbeddings ?? 0}` : '') +
+          (value.byMemoryClass
+            ? (value.semanticVectorState === 'deferred_local'
+              ? `\n记忆层：${JSON.stringify(value.byMemoryClass)}；语义向量暂缓（纯本地 FTS5 检索中，可选队列保留 ${value.pendingSemanticEmbeddings ?? 0} 条）；已阻止向量化 ${value.blockedSemanticEmbeddings ?? 0}`
+              : `\n记忆层：${JSON.stringify(value.byMemoryClass)}；语义向量待处理 ${value.pendingSemanticEmbeddings ?? 0}；已阻止向量化 ${value.blockedSemanticEmbeddings ?? 0}`)
+            : '') +
           (value.byStatus ? `\n状态：${JSON.stringify(value.byStatus)}` : '') +
           (value.vectorStats ? `\n工作区向量：${value.vectorStats.count ?? '?'} 条 / ${value.vectorStats.dim || 0} 维` : '') +
           (value.memoryVectorStats ? `\n记忆向量：${value.memoryVectorStats.count ?? '?'} 条 / ${value.memoryVectorStats.dim || 0} 维` : '')
@@ -470,6 +475,9 @@ const tools = () => [
         byKind: s.byKind,
         byMemoryClass: s.byMemoryClass,
         pendingSemanticEmbeddings: s.pendingSemanticEmbeddings,
+        semanticVectorState: s.semanticVectorState,
+        activePendingSemanticEmbeddings: s.activePendingSemanticEmbeddings,
+        semanticVectorNote: s.semanticVectorNote,
         failedSemanticEmbeddings: s.failedSemanticEmbeddings,
         blockedSemanticEmbeddings: s.blockedSemanticEmbeddings,
         byStatus: s.byStatus,
@@ -601,7 +609,7 @@ const tools = () => [
       render: (_args, value) => [{
         type: 'text',
         text: value.deferred
-          ? `语义向量化暂缓：当前使用本地检索。队列保留 ${value.pending ?? 0} 条。只有显式设置 DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=minimax 才会把已保存的语义短记忆发送给 MiniMax。`
+          ? `语义向量化暂缓：当前使用纯本地 FTS5 检索（可选队列保留 ${value.pending ?? 0} 条）。如需建立语义向量，可设置 DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=ollama（本机模型，零外发）、minimax 或 openai-compatible 后重跑本工具。`
           : `语义向量队列处理完成：新增向量 ${value.processed ?? 0} 条，失败 ${value.failed ?? 0} 条，待处理 ${value.pending ?? 0} 条（${value.embed || 'embedding provider'}）。`,
       }],
     },

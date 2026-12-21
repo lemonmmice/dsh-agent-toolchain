@@ -574,11 +574,12 @@ export class DshMemory {
     this.dataDir = dataDir || defaultDataDir();
     this.project = project;
     // 量化开关的优先级：显式参数 > 环境变量 > 关闭。
-    this.quantized = quantized !== undefined ? Boolean(quantized) : process.env.DSH_MEMORY_QUANTIZED === "1";
-    this.embed = embedProvider || new EmbedProvider({ cacheDir: path.join(this.dataDir, ".cache") });
+    this.quantized = quantized !== undefined ? Boolean(quantized) : envOr("DSH_MEMORY_QUANTIZED") === "1";
+    // 工作区与语义记忆各自读取独立前缀的环境变量，避免语义配置影响代码索引。
+    this.embed = embedProvider || new EmbedProvider({ cacheDir: path.join(this.dataDir, ".cache"), envPrefix: "DSH_MEMORY_EMBED" });
     this.memoryEmbed = memoryEmbedProvider || embedProvider || new EmbedProvider({
       cacheDir: path.join(this.dataDir, ".cache"),
-      provider: process.env.DSH_MEMORY_SEMANTIC_EMBED_PROVIDER || "bigram",
+      envPrefix: "DSH_MEMORY_SEMANTIC_EMBED",
     });
     // 解析并固定向量后端配置，后续 storage / read / write / index 子进程共用同一份。
     this.vectorConfig = resolveVectorBackendConfig({
@@ -1405,6 +1406,8 @@ export class DshMemory {
       model: this.embed.model,
       baseURL: this.embed.baseURL,
       dimensions: this.embed.dimensions ?? null,
+      providerKind: this.embed.providerKind ?? this.embed.mode,
+      isLocalEndpoint: this.embed.isLocalEndpoint === true,
       quantized: this.quantized,
       vectorBackend: this.vectorConfig.backend,
       qdrantUrl: this.vectorConfig.qdrantUrl,
@@ -1451,12 +1454,22 @@ export class DshMemory {
   }
 
   _decorateStatus(stats, timing) {
+    const pendingCount = Number(stats?.pendingSemanticEmbeddings) || 0;
+    // 纯本地模式保留队列但暂缓向量化，状态字段需要区分“暂缓”与“待处理”。
+    const semanticLocalOnly = this.memoryEmbed.mode === "bigram";
     return {
       chunks: Number(stats?.chunks) || 0,
       kvEntries: Number(stats?.kvEntries) || 0,
       byKind: normalizeByKind(stats?.byKind),
       byMemoryClass: stats?.byMemoryClass || { fact: 0, semantic: 0 },
-      pendingSemanticEmbeddings: Number(stats?.pendingSemanticEmbeddings) || 0,
+      pendingSemanticEmbeddings: pendingCount,
+      semanticVectorState: semanticLocalOnly ? "deferred_local" : (pendingCount > 0 ? "queued" : "ready"),
+      activePendingSemanticEmbeddings: semanticLocalOnly ? 0 : pendingCount,
+      semanticVectorNote: semanticLocalOnly
+        ? "local FTS5 retrieval is active; " + pendingCount + " semantic record(s) are preserved in the opt-in queue (set DSH_MEMORY_SEMANTIC_EMBED_PROVIDER to ollama, minimax or openai-compatible to build vectors)."
+        : (pendingCount > 0
+          ? pendingCount + " semantic record(s) queued for memory_vectorize_pending (" + this.memoryEmbed.label + ")."
+          : "all active semantic records are vectorized (" + this.memoryEmbed.label + ")."),
       failedSemanticEmbeddings: Number(stats?.failedSemanticEmbeddings) || 0,
       blockedSemanticEmbeddings: Number(stats?.blockedSemanticEmbeddings) || 0,
       expired: Number(stats?.expired) || 0,
@@ -1487,16 +1500,21 @@ export class DshMemory {
   embeddingStatus() {
     const endpointOf = (provider) => {
       if (provider.mode === "bigram") return "local";
+      if (provider.isLocalEndpoint === true) return "local (" + new URL(provider.baseURL).origin + ")";
       return "remote (" + new URL(provider.baseURL).origin + ")";
     };
     const workspaceEndpoint = endpointOf(this.embed);
     const memoryEndpoint = endpointOf(this.memoryEmbed);
     const hasRemote = workspaceEndpoint.startsWith("remote") || memoryEndpoint.startsWith("remote");
+    // 纯 bigram 保持旧值 local；本机向量服务明确展示回环来源，避免被误读成远端。
+    const embedEndpoint = hasRemote
+      ? "remote (workspace=" + workspaceEndpoint + "; semantic=" + memoryEndpoint + ")"
+      : (workspaceEndpoint === "local" && memoryEndpoint === "local"
+        ? "local"
+        : "local (workspace=" + workspaceEndpoint + "; semantic=" + memoryEndpoint + ")");
     return {
       embed: "workspace=" + this.embed.label + "; semantic=" + this.memoryEmbed.label,
-      embedEndpoint: hasRemote
-        ? "remote (workspace=" + workspaceEndpoint + "; semantic=" + memoryEndpoint + ")"
-        : "local",
+      embedEndpoint,
       workspaceEmbedEndpoint: workspaceEndpoint,
       memoryEmbedEndpoint: memoryEndpoint,
       note: "workspace chunks use " + workspaceEndpoint + "; semantic memory and memory-search queries use " + memoryEndpoint + ".",

@@ -4,14 +4,22 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![Release](https://img.shields.io/github/v/release/lemonmmice/dsh-agent-toolchain)](https://github.com/lemonmmice/dsh-agent-toolchain/releases)
+[![CI](https://github.com/lemonmmice/dsh-agent-toolchain/actions/workflows/ci.yml/badge.svg)](https://github.com/lemonmmice/dsh-agent-toolchain/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/@dsh-agent-toolchain/dsh-memory.svg)](https://www.npmjs.com/package/@dsh-agent-toolchain/dsh-memory)
 [![Node](https://img.shields.io/badge/node-20%2B-brightgreen.svg)](https://nodejs.org)
 [![MCP](https://img.shields.io/badge/MCP-stdio-8A2BE2.svg)](./mcp/README.md)
 
 这是一组插件加一个 MCP 服务。装上之后，编程 Agent 不只会写代码，还能**看到**正在运行的 Windows 桌面程序、**操作**它、**测量**它的性能、**抓下**它发出的网络请求，用这些来确认自己刚改的东西真的生效了。每个插件都是一块独立的积木；合在一起，就把「Agent 写了改动」和「改动确实能用」接上了，检查过程中的构建日志、截图、抓包、dump 都落盘留证。
 
-> **只想使用跨会话记忆？** [安装 dsh-memory](./plugins/dsh-memory/README.md) · [下载 Windows x64 安装包](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz) · 本地检索无需 API Key。
+> **只想使用跨会话记忆？** 一条命令安装（支持 `web` 与 `desktop`）：
+>
+> `dsh plugin --profile web add @dsh-agent-toolchain/dsh-memory`
+>
+> [安装说明](./plugins/dsh-memory/README.md) · [下载 Windows x64 v1.1.0](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.1.0/dsh-memory-1.1.0-win32-x64.tgz) · 默认纯本地 FTS5，支持本机 Ollama 零外发向量检索，可选 Qdrant 后端。
 
 [![dsh-memory 跨会话演示。第一个进程保存超时根因和证据，第二个进程按项目找回事实与经验。](./plugins/dsh-memory/demo.gif)](./plugins/dsh-memory/README.md)
+
+如果这个插件帮你省下了跨会话重复排障的时间，欢迎给仓库点一颗 Star 或提 Issue 反馈使用场景。
 
 **更多动图**　[从搜索结果定位代码](./plugins/dsh-memory/README.md#search-demo) · [跟踪规则变更与归档](./plugins/dsh-memory/README.md#history-demo) · [复跑全部示例](./scripts/demo-memory.mjs)
 

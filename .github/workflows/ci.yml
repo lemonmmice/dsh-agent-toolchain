@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install check and MCP dependencies
+        shell: pwsh
+        run: |
+          npm ci
+          npm ci --prefix mcp --omit=dev
+      - name: Build local vector module without machine paths
+        shell: pwsh
+        run: |
+          $env:DSH_MEMORY_STORE_OUTPUT_DIR = 'plugins/dsh-memory/bin/win32-x64'
+          npm run build:memory-store
+      - name: Run memory module and Qdrant/Ollama tests
+        shell: pwsh
+        run: npm run test:memory
+      - name: Run repository gate
+        shell: pwsh
+        run: npm run check
+      - name: Package standalone archive and clean-install test
+        shell: pwsh
+        run: |
+          npm run package:dsh-memory
+          npm run test:dsh-memory-package

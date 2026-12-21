@@ -1,8 +1,10 @@
 # dsh-memory
 
+[![CI](https://github.com/lemonmmice/dsh-agent-toolchain/actions/workflows/ci.yml/badge.svg)](https://github.com/lemonmmice/dsh-agent-toolchain/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/@dsh-agent-toolchain/dsh-memory.svg)](https://www.npmjs.com/package/@dsh-agent-toolchain/dsh-memory) [Windows x64 v1.1.0](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.1.0/dsh-memory-1.1.0-win32-x64.tgz) · [SHA-256](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.1.0/dsh-memory-1.1.0-win32-x64.tgz.sha256) · [Architecture](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-architecture.md)
+
 **Give your next coding session the evidence behind the last fix.** Save a verified fact while debugging, then keep the reusable lesson when the work is done. Search both locally without an API key.
 
-[Download Windows x64](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz) · [SHA-256](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz.sha256) · [中文快速上手](#中文快速上手) · [Architecture](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-architecture.md)
+[中文快速上手](#中文快速上手)
 
 [Why a successful write timed out](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-debugging.md) · [中文排障实录](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-debugging.zh.md)
 
@@ -46,11 +48,25 @@ Two projects share the key `retry.limit`. Change the demo rule from three retrie
 
 Use **Node.js 24 x64** and DeepSeek Harness (tested on DSH `0.3.0-rc.2`). The archive includes the native vector module. No checkout, Rust toolchain or cloud account required.
 
+Install from npm for DSH Web:
+
 ```powershell
-dsh plugin --profile web add https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.0.0/dsh-memory-1.0.0-win32-x64.tgz
+dsh plugin --profile web add @dsh-agent-toolchain/dsh-memory
 ```
 
-Restart the web profile. Ask your agent to run `memory_status`. Expect `sqlite-fts5+dshvec` and two `local` embedding endpoints. If the profile already loads a source copy, remove the duplicate registration before installing.
+For the official Electron desktop app, start it once to finish initialization, quit it, then run:
+
+```powershell
+dsh plugin --profile desktop add @dsh-agent-toolchain/dsh-memory
+```
+
+Install directly from the GitHub Release `v1.1.0` archive when you do not want to wait for npm mirror sync:
+
+```powershell
+dsh plugin --profile web add https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.1.0/dsh-memory-1.1.0-win32-x64.tgz
+```
+
+Restart the profile you installed into. Ask your agent to run `memory_status`. Expect `sqlite-fts5+dshvec` and two `local` embedding endpoints. If the profile already loads a source copy, remove the duplicate registration before installing.
 
 <details>
 <summary>Verify a manual download and install the local file</summary>
@@ -58,13 +74,21 @@ Restart the web profile. Ask your agent to run `memory_status`. Expect `sqlite-f
 Download both links above into the same directory. Run in PowerShell from that directory.
 
 ```powershell
-$file = 'dsh-memory-1.0.0-win32-x64.tgz'
+$file = 'dsh-memory-1.1.0-win32-x64.tgz'
 $expected = (Get-Content "$file.sha256" -Raw).Split(' ')[0]
 if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
 dsh plugin --profile web add (Resolve-Path $file).Path
 ```
 
 </details>
+
+## Deployment modes
+
+| Mode | Setup | Retrieval | Data path |
+| --- | --- | --- | --- |
+| Pure local SQLite FTS5 | Install the plugin and keep defaults | FTS5 / BM25 for workspace code and semantic memory; semantic records stay in the opt-in queue | Everything stays on this machine |
+| Local Ollama with `.dshvec` | Set `DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=ollama` and optionally `DSH_MEMORY_EMBED_PROVIDER=ollama`; run a local Ollama server such as `http://127.0.0.1:11434/v1` | Hybrid dense and BM25 retrieval with vectors in local `.dshvec` | Embedding requests and vectors stay on this machine |
+| Remote MiniMax or OpenAI with optional Qdrant | Set `minimax` or `openai-compatible` with an API key; optionally set `DSH_MEMORY_VECTOR_BACKEND=qdrant` and `DSH_MEMORY_QDRANT_URL` | Hybrid retrieval; vectors live in local `.dshvec` or in Qdrant | Embedding input leaves the machine; raw text remains in local SQLite |
 
 ## Try two sessions
 
@@ -103,6 +127,8 @@ The standalone bundle registers ten tools and agent guidance. The active agent c
 
 只安装独立包时，记忆由当前 Agent 调用工具读写。使用同一个项目名作为 scope，避免跨项目混用。插件不读取聊天日志，不额外调用聊天模型。开启远程向量化前，请先核对下表的数据去向。
 
+If this plugin saves you from repeating troubleshooting across sessions, consider giving the repository a Star or opening an Issue to share your use case. 如果这个插件帮你省下了跨会话重复排障的时间，欢迎给仓库点一颗 Star 或提 Issue 反馈使用场景。
+
 ## Tools
 
 | Goal | Calls |
@@ -116,13 +142,16 @@ Set `memoryClass` to `fact` or `semantic`. By default, `convention` and `procedu
 
 ## What leaves the machine?
 
-| Setting | Default | When a remote provider is enabled |
+| Setting | Default | Effect and data path |
 | --- | --- | --- |
-| `DSH_MEMORY_EMBED_PROVIDER` | Local BM25 | Workspace chunks with file metadata and workspace queries |
-| `DSH_MEMORY_SEMANTIC_EMBED_PROVIDER` | Local BM25 | Saved semantic text, including eligible older entries, and memory queries |
+| `DSH_MEMORY_EMBED_PROVIDER` | `bigram` (local BM25) | Workspace embedding provider: `bigram`, `ollama`, `minimax` or `openai-compatible`. Remote providers send workspace chunks with file metadata and workspace queries |
+| `DSH_MEMORY_SEMANTIC_EMBED_PROVIDER` | `bigram` (local BM25) | Semantic-memory provider with the same choices. Remote providers send saved semantic text, including eligible older entries, and memory queries |
+| `ollama` provider option | Off | Connects to a local Ollama endpoint such as `http://127.0.0.1:11434/v1` with no API key; data stays on this machine |
+| `openai-compatible` provider option | Off | With an API key, sends embedding input to the configured remote endpoint. With a loopback base URL and no API key, switches to keyless local mode automatically |
+| `DSH_MEMORY_SEMANTIC_EMBED_BASE_URL` / `DSH_MEMORY_SEMANTIC_EMBED_MODEL` | Shared `DSH_MEMORY_EMBED_*` values | Override the base URL and model for semantic memory independently from workspace indexing |
 | `DSH_MEMORY_VECTOR_BACKEND` | `dshvec` (local file) | When set to `qdrant`, normalized vectors and chunk/memory IDs are stored in Qdrant (`DSH_MEMORY_QDRANT_URL`, optional `DSH_MEMORY_QDRANT_API_KEY` and `DSH_MEMORY_QDRANT_COLLECTION_PREFIX`); raw text remains in local SQLite |
 
-Both accept `bigram`, `minimax` or `openai-compatible`. Set the corresponding credential in your environment. MiniMax uses `MINIMAX_CN_API_KEY`. OpenAI-compatible endpoints use `DSH_MEMORY_EMBED_API_KEY` or `OPENAI_API_KEY`. Base URL and model overrides are shared across providers. Check both routes before processing pending records. A combined search can send a query to both providers. Use `mode=bm25` for local search.
+Both provider variables accept `bigram`, `ollama`, `minimax` or `openai-compatible`. Set the corresponding credential in your environment. MiniMax uses `MINIMAX_CN_API_KEY`. OpenAI-compatible endpoints use `DSH_MEMORY_EMBED_API_KEY` or `OPENAI_API_KEY`; a loopback `openai-compatible` endpoint without a key runs locally. Base URL and model overrides are shared across providers, and the semantic variables above override them for memory independently. Check both routes before processing pending records. A combined search can send a query to both providers. Use `mode=bm25` for local search.
 
 The SQLite database, audit trail, vectors and cache live under `~/.dsh/memory` by default. Set `DSH_MEMORY_DIR` to a private local directory to isolate a profile. Scopes organize results within a shared database. They do not enforce access permissions. The sensitive-string filter catches common credential formats but cannot detect all confidential data. Save concise, redacted observations and index only directories you intend to share with the agent.
 

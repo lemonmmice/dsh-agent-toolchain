@@ -133,8 +133,10 @@ Same `DSH_*` variables as the plugins:
 | `DSH_BUILD_PLATFORM` | build_run | override the auto-resolved platform (`x86` / `Any CPU` / …) |
 | `DSH_BUILD_MSBUILD` | build_run | explicit MSBuild path (auto-detect otherwise) |
 | `DSH_MEMORY_DIR` | memory tools | data dir (default `~/.dsh/memory`) |
-| `DSH_MEMORY_EMBED_PROVIDER` | memory_index / memory_search | Optional workspace embedding provider (`minimax` / `openai-compatible`); default local bigram/BM25 |
-| `DSH_MEMORY_SEMANTIC_EMBED_PROVIDER` | memory_search / memory_vectorize_pending | Optional semantic-memory provider; default local bigram/BM25 |
+| `DSH_MEMORY_EMBED_PROVIDER` | memory_index / memory_search | Workspace embedding provider: `bigram` (default, local BM25), `ollama` (local, no API key), `minimax` or `openai-compatible` |
+| `DSH_MEMORY_SEMANTIC_EMBED_PROVIDER` | memory_search / memory_vectorize_pending | Semantic-memory provider with the same choices; default local `bigram` / BM25 |
+| `DSH_MEMORY_VECTOR_BACKEND` | memory_index / memory_search / memory_status | Vector storage backend: `dshvec` (default local file) or `qdrant` |
+| `DSH_MEMORY_QDRANT_URL` | memory tools | Qdrant REST base URL when `DSH_MEMORY_VECTOR_BACKEND=qdrant` (default `http://127.0.0.1:6333`) |
 | `MINIMAX_CN_API_KEY` | memory embedding | Credential used only when a MiniMax provider is explicitly selected |
 | `DSH_FAILURE_CORPUS_DIR` | internal failure corpus | corpus dir (default `~/.dsh-agent-toolchain/failure-corpus`) |
 | `DSH_API_CAPTURE_STORE` | capture tools | capture store dir (default `~/.dsh/api-capture`, shared with the panel) |

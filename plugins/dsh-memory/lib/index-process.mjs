@@ -33,6 +33,9 @@ process.on("message", async (message) => {
       embed.model = config.model;
       embed.baseURL = config.baseURL;
       embed.dimensions = config.dimensions ?? undefined;
+      // providerKind 与 isLocalEndpoint 决定状态展示与错误提示，必须随配置一起还原。
+      embed.providerKind = config.providerKind ?? config.mode;
+      embed.isLocalEndpoint = Boolean(config.isLocalEndpoint);
       memory = new DshMemory({
         dataDir: config.dataDir,
         project: config.project,

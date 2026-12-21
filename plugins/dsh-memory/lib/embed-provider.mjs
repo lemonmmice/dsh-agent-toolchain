@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { envOr } from "../../../lib/env-fallback.mjs";
 
 const DEFAULT_MINIMAX_BASE = "https://api.minimax.chat/v1";
 const DEFAULT_OPENAI_BASE = "https://api.openai.com/v1";
@@ -19,7 +20,8 @@ const DEFAULT_TIMEOUT_MS = 20_000;
 /** 读取 ~/.dsh/.credentials.yaml 中的大写键值；文件不存在或格式异常时返回空对象。 */
 function readCreds() {
   try {
-    const home = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
+    // DSH_HOME 走 envOr：Windows 长活宿主无需重启也能读到后来设置的用户级变量。
+    const home = envOr("DSH_HOME") || path.join(os.homedir(), ".dsh");
     const file = path.join(home, ".credentials.yaml");
     if (!fs.existsSync(file)) return {};
     const out = {};
@@ -52,8 +54,18 @@ function bigramVector(text) {
 }
 
 function timeoutLimit() {
-  const configured = Number(process.env.DSH_MEMORY_EMBED_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS;
+  const configured = Number(envOr("DSH_MEMORY_EMBED_TIMEOUT_MS")) || DEFAULT_TIMEOUT_MS;
   return Math.max(100, configured);
+}
+
+/** 判断 embedding 端点是否指向本机回环地址；解析失败按非回环处理。 */
+export function isLoopbackEndpoint(rawUrl) {
+  try {
+    const host = new URL(String(rawUrl)).hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
 }
 
 function clampBatchSize(value) {
@@ -63,50 +75,95 @@ function clampBatchSize(value) {
 }
 
 export class EmbedProvider {
-  constructor({ cacheDir = null, apiKey = undefined, provider = undefined, baseURL = undefined, model = undefined, dimensions = undefined } = {}) {
+  constructor({ cacheDir = null, apiKey = undefined, provider = undefined, baseURL = undefined, model = undefined, dimensions = undefined, envPrefix = "DSH_MEMORY_EMBED", isLocalEndpoint = undefined } = {}) {
     this.cacheDir = cacheDir;
     this.dimensions = dimensions ?? undefined;
     this._inflight = new Map();
 
-    const requested = String(provider || process.env.DSH_MEMORY_EMBED_PROVIDER || "bigram").trim().toLowerCase();
+    // 环境变量回退统一走 envOr，语义记忆使用独立前缀时不会误读工作区 provider。
+    const requested = String(provider || envOr(envPrefix + "_PROVIDER") || "bigram").trim().toLowerCase();
+    const wantsOllama = requested === "ollama";
     const wantsOpenAI = requested === "openai" || requested === "openai-compatible";
     const wantsMiniMax = requested === "minimax";
     const wantsLocal = requested === "bigram" || requested === "local";
+    if (!wantsOllama && !wantsOpenAI && !wantsMiniMax && !wantsLocal) {
+      throw new TypeError("DSH_MEMORY_EMBED_PROVIDER must be bigram, ollama, minimax or openai-compatible");
+    }
     const explicitKey = apiKey !== undefined;
     const creds = explicitKey || wantsLocal ? {} : readCreds();
-    const openaiKey = wantsOpenAI
-      ? (explicitKey
-          ? (apiKey || null)
-          : (process.env.DSH_MEMORY_EMBED_API_KEY || process.env.OPENAI_API_KEY || creds.DSH_MEMORY_EMBED_API_KEY || creds.OPENAI_API_KEY || null))
-      : null;
-    const minimaxKey = wantsMiniMax
-      ? (explicitKey
-          ? (apiKey || null)
-          : (process.env.MINIMAX_CN_API_KEY || creds.MINIMAX_CN_API_KEY || null))
-      : null;
-
-    if (wantsOpenAI && openaiKey) {
-      this.mode = "openai";
-      this.apiKey = openaiKey;
-      this.baseURL = String(baseURL || process.env.DSH_MEMORY_EMBED_BASE_URL || DEFAULT_OPENAI_BASE).replace(/\/+$/, "");
-      this.model = String(model || process.env.DSH_MEMORY_EMBED_MODEL || DEFAULT_OPENAI_MODEL);
-    } else if (minimaxKey) {
-      this.mode = "minimax";
-      this.apiKey = minimaxKey;
-      this.baseURL = String(baseURL || process.env.DSH_MEMORY_EMBED_BASE_URL || DEFAULT_MINIMAX_BASE).replace(/\/+$/, "");
-      this.model = String(model || process.env.DSH_MEMORY_EMBED_MODEL || "embo-01");
-    } else {
-      if (!wantsLocal && !wantsOpenAI && !wantsMiniMax) {
-        throw new TypeError("DSH_MEMORY_EMBED_PROVIDER must be bigram, minimax or openai-compatible");
-      }
+    const resolvedBase = baseURL || envOr(envPrefix + "_BASE_URL") || envOr("DSH_MEMORY_EMBED_BASE_URL");
+    const resolvedModel = model || envOr(envPrefix + "_MODEL") || envOr("DSH_MEMORY_EMBED_MODEL");
+    const resolvedOpenaiKey = explicitKey || wantsLocal
+      ? null
+      : (envOr(envPrefix + "_API_KEY") || envOr("DSH_MEMORY_EMBED_API_KEY") || envOr("OPENAI_API_KEY")
+        || creds[envPrefix + "_API_KEY"] || creds.DSH_MEMORY_EMBED_API_KEY || creds.OPENAI_API_KEY || null);
+    const resolvedMinimaxKey = explicitKey || wantsLocal
+      ? null
+      : (envOr("MINIMAX_CN_API_KEY") || creds.MINIMAX_CN_API_KEY || null);
+    // 所有降级路径共用同一套本地 bigram 字段，保证 mode 与端点信息一致。
+    const fallbackBigram = () => {
       this.mode = "bigram";
+      this.providerKind = "bigram";
       this.apiKey = null;
       this.baseURL = baseURL ? String(baseURL).replace(/\/+$/, "") : null;
       this.model = model ? String(model) : null;
+      this.isLocalEndpoint = true;
+    };
+
+    if (wantsLocal) {
+      fallbackBigram();
+    } else if (wantsOllama) {
+      if (explicitKey && !apiKey) {
+        // 显式 apiKey:null 表示强制本地，即使 provider=ollama 也降级 bigram。
+        fallbackBigram();
+      } else {
+        this.mode = "openai";
+        this.providerKind = "ollama";
+        this.apiKey = explicitKey ? (apiKey || null) : resolvedOpenaiKey;
+        this.baseURL = String(resolvedBase || "http://127.0.0.1:11434/v1").replace(/\/+$/, "");
+        this.model = String(resolvedModel || "nomic-embed-text");
+        this.isLocalEndpoint = isLocalEndpoint !== undefined ? Boolean(isLocalEndpoint) : isLoopbackEndpoint(this.baseURL);
+      }
+    } else if (wantsOpenAI) {
+      const candidateBase = String(resolvedBase || DEFAULT_OPENAI_BASE).replace(/\/+$/, "");
+      const openaiKey = explicitKey ? (apiKey || null) : resolvedOpenaiKey;
+      if (openaiKey) {
+        // 带显式 key 的 openai 保持远端标记，即使测试或代理指向本机回环地址。
+        this.mode = "openai";
+        this.providerKind = "openai";
+        this.apiKey = openaiKey;
+        this.baseURL = candidateBase;
+        this.model = String(resolvedModel || DEFAULT_OPENAI_MODEL);
+        this.isLocalEndpoint = isLocalEndpoint !== undefined ? Boolean(isLocalEndpoint) : false;
+      } else if (!explicitKey && isLoopbackEndpoint(candidateBase)) {
+        // 未传 apiKey 且端点在本机回环地址：按本机无密钥服务处理，不要求远端 key。
+        this.mode = "openai";
+        this.providerKind = "openai-local";
+        this.apiKey = null;
+        this.baseURL = candidateBase;
+        this.model = String(resolvedModel || DEFAULT_OPENAI_MODEL);
+        this.isLocalEndpoint = isLocalEndpoint !== undefined ? Boolean(isLocalEndpoint) : true;
+      } else {
+        fallbackBigram();
+      }
+    } else {
+      // MiniMax 继续使用显式 key 或环境/凭据文件中的 key，缺少 key 时本地降级。
+      const minimaxKey = explicitKey ? (apiKey || null) : resolvedMinimaxKey;
+      if (minimaxKey) {
+        this.mode = "minimax";
+        this.providerKind = "minimax";
+        this.apiKey = minimaxKey;
+        this.baseURL = String(resolvedBase || DEFAULT_MINIMAX_BASE).replace(/\/+$/, "");
+        this.model = String(resolvedModel || "embo-01");
+        this.isLocalEndpoint = false;
+      } else {
+        fallbackBigram();
+      }
     }
   }
 
   get label() {
+    if (this.providerKind === "ollama") return `Ollama (${this.model})`;
     if (this.mode === "openai") return `OpenAI (${this.model})`;
     if (this.mode === "minimax") return "MiniMax embo-01";
     return "bigram（本地降级）";
@@ -184,9 +241,13 @@ export class EmbedProvider {
             texts: clipped,
             type: inputType === "db" ? "db" : "query",
           };
+      // 本机 ollama / 回环兼容服务没有 key 时只发 Content-Type，不带空 Authorization 头。
+      const headers = this.apiKey
+        ? { "Content-Type": "application/json", Authorization: "Bearer " + this.apiKey }
+        : { "Content-Type": "application/json" };
       const res = await fetch(this._endpoint(), {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer " + this.apiKey },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       });
@@ -217,10 +278,19 @@ export class EmbedProvider {
     } catch (error) {
       const timedOut = controller.signal.aborted;
       const status = Number.isInteger(error?.httpStatus) ? "HTTP " + error.httpStatus : null;
+      const origin = new URL(this.baseURL).origin;
+      // 本机服务与远端服务给出不同的排查建议：本地优先检查服务地址，远端保留超时/key 建议。
+      if (this.isLocalEndpoint) {
+        const why = timedOut
+          ? "本地 embedding 服务请求超时 " + timeoutMs + "ms"
+          : "本地 embedding 服务请求失败：" + (status || "网络或响应格式错误");
+        throw new Error(why + "（" + origin + "）。" +
+          "下一步：检查本机 embedding 服务地址与模型是否可用，或改回 bigram 本地检索。");
+      }
       const why = timedOut
         ? "远程 embedding 超时 " + timeoutMs + "ms"
         : "远程 embedding 失败：" + (status || "网络或响应格式错误");
-      throw new Error(why + "（" + new URL(this.baseURL).origin + "）。" +
+      throw new Error(why + "（" + origin + "）。" +
         "下一步：① 调大 DSH_MEMORY_EMBED_TIMEOUT_MS 后重试；" +
         "② 或移除 API key 走本地 bigram 降级（不外传、不需网络）。");
     } finally {

@@ -32,7 +32,7 @@ import { QdrantVectorStore, pointUuid } from '../plugins/dsh-memory/lib/qdrant-s
 import { VECTOR_BACKENDS, resolveVectorBackendConfig, createVectorStore } from '../plugins/dsh-memory/lib/vector-backend.mjs'
 import { tokenizeForIndex, buildFtsQuery, looksLikeCodeQuery, estimateTokens } from '../plugins/dsh-memory/lib/tokenizer.mjs'
 import { splitIntoChunks, CHUNKER_VERSION } from '../plugins/dsh-memory/lib/chunker.mjs'
-import { EmbedProvider, similarity } from '../plugins/dsh-memory/lib/embed-provider.mjs'
+import { EmbedProvider, similarity, isLoopbackEndpoint } from '../plugins/dsh-memory/lib/embed-provider.mjs'
 import { MemoryStorageV2 } from '../plugins/dsh-memory/lib/storage-v2.mjs'
 import { rrfFuse, cognitiveActivation, lexicalSimilarity, applyDiversityAndCap } from '../plugins/dsh-memory/lib/ranker.mjs'
 import { DshMemory } from '../plugins/dsh-memory/lib/memory.mjs'
@@ -642,8 +642,16 @@ async function testChunker() {
 // ---------------------------------------------------------------------------
 async function testEmbedProvider() {
   const savedEnv = {}
-  for (const key of ['MINIMAX_CN_API_KEY', 'OPENAI_API_KEY', 'DSH_MEMORY_EMBED_API_KEY', 'DSH_MEMORY_EMBED_TIMEOUT_MS', 'DSH_HOME', 'DSH_NO_ENV_FALLBACK']) {
+  const envKeys = [
+    'MINIMAX_CN_API_KEY', 'OPENAI_API_KEY', 'DSH_MEMORY_EMBED_API_KEY',
+    'DSH_MEMORY_EMBED_PROVIDER', 'DSH_MEMORY_SEMANTIC_EMBED_PROVIDER',
+    'DSH_MEMORY_EMBED_BASE_URL', 'DSH_MEMORY_EMBED_MODEL',
+    'DSH_MEMORY_SEMANTIC_EMBED_BASE_URL', 'DSH_MEMORY_SEMANTIC_EMBED_MODEL',
+    'DSH_MEMORY_SEMANTIC_EMBED_API_KEY', 'DSH_MEMORY_EMBED_TIMEOUT_MS', 'DSH_HOME', 'DSH_NO_ENV_FALLBACK',
+  ]
+  for (const key of envKeys) {
     savedEnv[key] = process.env[key]
+    delete process.env[key]
   }
   const servers = []
   try {
@@ -651,6 +659,7 @@ async function testEmbedProvider() {
     process.env.MINIMAX_CN_API_KEY = 'env-minimax-key-should-not-be-used'
     process.env.OPENAI_API_KEY = 'env-openai-key-should-not-be-used'
     process.env.DSH_NO_ENV_FALLBACK = '1'
+    process.env.DSH_HOME = path.join(tempRoot, 'embed-home')
     const local = new EmbedProvider({ apiKey: null, provider: 'minimax', cacheDir: path.join(tempRoot, 'embed-cache-local') })
     eq(local.mode, 'bigram', 'apiKey:null: 即使环境里有 MiniMax key 也强制本地 bigram')
     eq(local.apiKey, null, 'apiKey:null: 不保留任何 key')
@@ -660,6 +669,17 @@ async function testEmbedProvider() {
     eq(localVector.kind, 'bigram', 'apiKey:null: embed 返回本地 bigram 稀疏向量')
     near(similarity(localVector, await local.embed('原子写入')), 1, 1e-12,
       'apiKey:null: 相同文本本地相似度为 1')
+
+    // 清除 (a) 注入的环境 key，后续本机无密钥用例不受远端凭据影响。
+    delete process.env.MINIMAX_CN_API_KEY
+    delete process.env.OPENAI_API_KEY
+
+    // (a2) 回环地址判定
+    eq(isLoopbackEndpoint('http://127.0.0.1:11434/v1'), true, 'loopback: 127.0.0.1 判定为本机')
+    eq(isLoopbackEndpoint('http://localhost:11434/v1'), true, 'loopback: localhost 判定为本机')
+    eq(isLoopbackEndpoint('http://[::1]:11434/v1'), true, 'loopback: [::1] 判定为本机')
+    eq(isLoopbackEndpoint('https://api.example.com/v1'), false, 'loopback: 外网域名判定为非本机')
+    eq(isLoopbackEndpoint('not a url'), false, 'loopback: 非法字符串判定为非本机')
 
     // (b) MiniMax 非对称 type=db/query + 缓存按 inputType 隔离
     const miniCache = path.join(tempRoot, 'embed-cache-minimax')
@@ -724,6 +744,7 @@ async function testEmbedProvider() {
       model: 'text-embedding-3-small', dimensions: 4, cacheDir: openaiCache,
     })
     eq(openai.mode, 'openai', 'openai: provider=openai 选择兼容模式')
+    eq(openai.isLocalEndpoint, false, 'openai: 显式 key 即使指向回环也保持远端标记')
     const three = await openai.embedBatch(['a', 'b', 'c'], { inputType: 'db' })
     eq(three.map((vector) => vector[0]).join(','), '1,2,3', 'openai: 乱序 data.index 被排序回输入顺序')
     eq(openaiServer.requests[0].body.input.length, 3, 'openai: 请求体使用 input 数组')
@@ -779,6 +800,55 @@ async function testEmbedProvider() {
     }
     ok(/HTTP 503/.test(errorMessage), 'error: 非 2xx 暴露可诊断状态码 HTTP 503', errorMessage)
     ok(!errorMessage.includes('SECRET_RESPONSE_BODY_MARKER'), 'error: 响应体不进错误信息（脱敏）', errorMessage)
+
+    // (h) 本机 ollama：无 API Key，请求头不带 Authorization
+    const ollamaServer = await startEmbedServer((req, res, body) => {
+      const count = (body?.input || []).length
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        data: Array.from({ length: count }, (_, index) => ({ index, embedding: [1, 0, 0, 0] })),
+      }))
+    })
+    servers.push(ollamaServer)
+    const ollama = new EmbedProvider({
+      provider: 'ollama',
+      baseURL: ollamaServer.base,
+      cacheDir: path.join(tempRoot, 'embed-cache-ollama'),
+    })
+    eq(ollama.mode, 'openai', 'ollama: 走 OpenAI 兼容请求模式')
+    eq(ollama.providerKind, 'ollama', 'ollama: providerKind=ollama')
+    eq(ollama.apiKey, null, 'ollama: 默认无 API Key')
+    eq(ollama.label, 'Ollama (nomic-embed-text)', 'ollama: label 显示 Ollama 模型名')
+    eq(ollama.isLocalEndpoint, true, 'ollama: 回环端点标记 isLocalEndpoint=true')
+    const ollamaVector = await ollama.embed('本地 ollama 向量', { inputType: 'query' })
+    ok(Array.isArray(ollamaVector) && ollamaVector[0] === 1, 'ollama: 返回向量正常', ollamaVector)
+    eq(ollamaServer.requests.length, 1, 'ollama: 发出一次 embeddings 请求')
+    eq(ollamaServer.requests[0].url, '/v1/embeddings', 'ollama: 请求路径为 /v1/embeddings')
+    eq(ollamaServer.requests[0].headers.authorization, undefined, 'ollama: 请求头不带 Authorization')
+    eq(ollamaServer.requests[0].body.model, 'nomic-embed-text', 'ollama: 默认模型 nomic-embed-text')
+    const ollamaForced = new EmbedProvider({ provider: 'ollama', apiKey: null, baseURL: ollamaServer.base })
+    eq(ollamaForced.mode, 'bigram', 'ollama: 显式 apiKey:null 强制降级 bigram')
+
+    // (i) openai-compatible：回环地址未传 key 时自动启用本机无密钥模式
+    const loopback = new EmbedProvider({
+      provider: 'openai-compatible',
+      baseURL: ollamaServer.base,
+      cacheDir: path.join(tempRoot, 'embed-cache-loopback'),
+    })
+    eq(loopback.mode, 'openai', 'openai-compatible: 本机回环自动启用 openai 模式')
+    eq(loopback.providerKind, 'openai-local', 'openai-compatible: providerKind=openai-local')
+    eq(loopback.apiKey, null, 'openai-compatible: 本机回环无需 API Key')
+    eq(loopback.isLocalEndpoint, true, 'openai-compatible: 本机回环标记 isLocalEndpoint=true')
+    eq(loopback.label, 'OpenAI (text-embedding-3-small)', 'openai-compatible: label 使用默认模型名')
+    const loopbackVector = await loopback.embed('本机兼容服务', { inputType: 'query' })
+    ok(Array.isArray(loopbackVector) && loopbackVector[0] === 1, 'openai-compatible: 本机无密钥请求返回向量', loopbackVector)
+    eq(ollamaServer.requests.at(-1).headers.authorization, undefined, 'openai-compatible: 本机无密钥请求不带 Authorization')
+    const loopbackForced = new EmbedProvider({
+      provider: 'openai-compatible',
+      baseURL: ollamaServer.base,
+      apiKey: null,
+    })
+    eq(loopbackForced.mode, 'bigram', 'openai-compatible: 显式 apiKey:null 仍强制降级 bigram')
   } finally {
     for (const server of servers) await server.close().catch(() => {})
     for (const [key, value] of Object.entries(savedEnv)) {
@@ -1758,6 +1828,42 @@ async function testToolContract() {
     'plugin: ' + tool.name + ' render() 始终返回非空 text 输出')
   }
 
+  // 9b2 memory_status 渲染区分纯本地暂缓队列与待处理向量队列
+  const statusTool = captured.find((tool) => tool.name === 'memory_status')
+  const statusBase = {
+    chunks: 2, files: 1, kvEntries: 1,
+    byKind: { fact: 0, convention: 0, debug: 0 },
+    byMemoryClass: { fact: 0, semantic: 1 },
+    embed: 'bigram（本地降级）', embedEndpoint: 'local',
+    storageEngine: 'sqlite-fts5+dshvec', dbBytes: 1024,
+    workspaceEmbedEndpoint: 'local', memoryEmbedEndpoint: 'local',
+  }
+  const deferredText = statusTool.output.render({}, {
+    ...statusBase,
+    pendingSemanticEmbeddings: 3,
+    blockedSemanticEmbeddings: 1,
+    semanticVectorState: 'deferred_local',
+  })[0].text
+  ok(deferredText.includes('记忆层：{"fact":0,"semantic":1}；语义向量暂缓（纯本地 FTS5 检索中，可选队列保留 3 条）；已阻止向量化 1'),
+    'plugin: memory_status deferred_local 渲染暂缓队列说明', deferredText)
+  ok(!deferredText.includes('语义向量待处理'), 'plugin: memory_status deferred_local 不渲染待处理字样', deferredText)
+  const queuedText = statusTool.output.render({}, {
+    ...statusBase,
+    embed: 'Ollama (nomic-embed-text)',
+    embedEndpoint: 'local (workspace=local; semantic=local (http://127.0.0.1:11434))',
+    memoryEmbedEndpoint: 'local (http://127.0.0.1:11434)',
+    pendingSemanticEmbeddings: 2,
+    blockedSemanticEmbeddings: 0,
+    semanticVectorState: 'queued',
+  })[0].text
+  ok(queuedText.includes('记忆层：{"fact":0,"semantic":1}；语义向量待处理 2；已阻止向量化 0'),
+    'plugin: memory_status queued 渲染待处理队列说明', queuedText)
+
+  const vectorizeTool = captured.find((tool) => tool.name === 'memory_vectorize_pending')
+  const vectorizeDeferredText = vectorizeTool.output.render({}, { deferred: true, pending: 3 })[0].text
+  ok(vectorizeDeferredText.includes('语义向量化暂缓：当前使用纯本地 FTS5 检索（可选队列保留 3 条）。如需建立语义向量，可设置 DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=ollama（本机模型，零外发）、minimax 或 openai-compatible 后重跑本工具。'),
+    'plugin: memory_vectorize_pending deferred 渲染本机 ollama 提示', vectorizeDeferredText)
+
   // 9c MCP：真实拉起 stdio server，实调 10 个 memory_* 工具
   await testMcpContract()
 }
@@ -2303,6 +2409,147 @@ async function testPluggableVectorBackend() {
 }
 
 // ---------------------------------------------------------------------------
+// 11. 本机 Ollama / 回环 embedding：队列状态与跨进程工作区向量
+// ---------------------------------------------------------------------------
+async function testOllamaLocalEmbeddings() {
+  const root = path.join(tempRoot, 'ollama-local')
+  const ws = path.join(root, 'ws')
+  const dataDir = path.join(root, 'data')
+  const queueDataDir = path.join(root, 'queue-data')
+  const home = path.join(root, 'home')
+  fs.mkdirSync(ws, { recursive: true })
+  fs.mkdirSync(home, { recursive: true })
+  writeFile(ws, 'docs/ollama-note.md', '# 本地向量\n\nollama hybrid marker 本机向量检索目标。\n')
+  const envKeys = [
+    'DSH_NO_ENV_FALLBACK', 'DSH_HOME',
+    'DSH_MEMORY_EMBED_PROVIDER', 'DSH_MEMORY_SEMANTIC_EMBED_PROVIDER',
+    'DSH_MEMORY_EMBED_BASE_URL', 'DSH_MEMORY_EMBED_MODEL',
+    'DSH_MEMORY_SEMANTIC_EMBED_BASE_URL', 'DSH_MEMORY_SEMANTIC_EMBED_MODEL',
+    'DSH_MEMORY_EMBED_API_KEY', 'DSH_MEMORY_SEMANTIC_EMBED_API_KEY',
+    'MINIMAX_CN_API_KEY', 'OPENAI_API_KEY',
+    'DSH_MEMORY_VECTOR_BACKEND', 'DSH_MEMORY_QDRANT_URL',
+  ]
+  const savedEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]))
+  const restoreEnv = () => {
+    for (const key of envKeys) {
+      if (savedEnv[key] === undefined) delete process.env[key]
+      else process.env[key] = savedEnv[key]
+    }
+  }
+  for (const key of envKeys) delete process.env[key]
+  process.env.DSH_NO_ENV_FALLBACK = '1'
+  process.env.DSH_HOME = home
+  process.env.DSH_MEMORY_EMBED_PROVIDER = 'bigram'
+  process.env.DSH_MEMORY_SEMANTIC_EMBED_PROVIDER = 'bigram'
+  const servers = []
+  let queueMemory = null
+  let indexMemory = null
+  try {
+    const server = await startEmbedServer((req, res, body) => {
+      const inputs = Array.isArray(body?.input) ? body.input : [body?.input ?? '']
+      const data = inputs.map((_, index) => {
+        const vector = new Array(24).fill(0)
+        vector[0] = 1
+        return { index, embedding: vector }
+      })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ data }))
+    })
+    servers.push(server)
+
+    // 队列状态：默认 bigram 为 deferred_local，切换到本机 ollama 后变为 queued
+    queueMemory = new DshMemory({ dataDir: queueDataDir, project: 'ollama-queue' })
+    eq(queueMemory.memoryEmbed.mode, 'bigram', 'ollama queue: 默认语义记忆为本地 bigram')
+    const saved = await queueMemory.rememberAsync('ollama-rule', '本机 ollama 向量化目标语义记忆', 'ollama-scope', {
+      kind: 'procedural', memoryClass: 'semantic', evidence: 'ollama local test',
+    })
+    eq(saved.memoryClass, 'semantic', 'ollama queue: 保存 semantic 记忆')
+    eq(saved.hasVector, false, 'ollama queue: 先写入 SQLite 等待向量化')
+    const deferredStatus = await queueMemory.statusAsync()
+    eq(deferredStatus.pendingSemanticEmbeddings, 1, 'ollama queue: 初始 pendingSemanticEmbeddings=1')
+    eq(deferredStatus.semanticVectorState, 'deferred_local', 'ollama queue: 初始 semanticVectorState=deferred_local')
+    eq(deferredStatus.activePendingSemanticEmbeddings, 0, 'ollama queue: 纯本地模式 activePendingSemanticEmbeddings=0')
+    ok(deferredStatus.semanticVectorNote.includes('opt-in queue'),
+      'ollama queue: deferred note 说明可选队列', deferredStatus.semanticVectorNote)
+    const deferredRun = await queueMemory.processPendingSemanticEmbeddingsAsync({ limit: 10, budgetMs: 5000 })
+    eq(deferredRun.deferred, true, 'ollama queue: bigram 模式返回 deferred')
+    eq(deferredRun.pending, 1, 'ollama queue: 暂缓后队列保留')
+
+    queueMemory.memoryEmbed = new EmbedProvider({
+      provider: 'ollama',
+      baseURL: server.base,
+      cacheDir: path.join(root, 'queue-cache'),
+    })
+    eq(queueMemory.memoryEmbed.providerKind, 'ollama', 'ollama queue: 切换 providerKind=ollama')
+    eq(queueMemory.memoryEmbed.isLocalEndpoint, true, 'ollama queue: 切换为本机端点')
+    const queuedStatus = await queueMemory.statusAsync()
+    eq(queuedStatus.pendingSemanticEmbeddings, 1, 'ollama queue: 切换后 pendingSemanticEmbeddings=1')
+    eq(queuedStatus.semanticVectorState, 'queued', 'ollama queue: 切换后 semanticVectorState=queued')
+    eq(queuedStatus.activePendingSemanticEmbeddings, 1, 'ollama queue: 切换后 activePendingSemanticEmbeddings=1')
+    ok(queuedStatus.semanticVectorNote.includes('memory_vectorize_pending'),
+      'ollama queue: queued note 指向 memory_vectorize_pending', queuedStatus.semanticVectorNote)
+    const queuedEmbed = queueMemory.embeddingStatus()
+    ok(String(queuedEmbed.embedEndpoint).startsWith('local'),
+      'ollama queue: 切换后 embedEndpoint 以 local 开头', queuedEmbed)
+    ok(!String(queuedEmbed.embedEndpoint).startsWith('remote'),
+      'ollama queue: 切换后 embedEndpoint 不标为 remote', queuedEmbed)
+
+    const vectorized = await queueMemory.processPendingSemanticEmbeddingsAsync({ limit: 10, budgetMs: 10000 })
+    eq(vectorized.deferred, false, 'ollama queue: ollama 模式执行向量化')
+    eq(vectorized.processed, 1, 'ollama queue: 向量化 1 条')
+    eq(vectorized.failed, 0, 'ollama queue: 无失败记录')
+    eq(vectorized.pending, 0, 'ollama queue: pending 清零 24 -> 0')
+    const readyStatus = await queueMemory.statusAsync()
+    eq(readyStatus.pendingSemanticEmbeddings, 0, 'ollama queue: 完成后 pendingSemanticEmbeddings=0')
+    eq(readyStatus.semanticVectorState, 'ready', 'ollama queue: 完成后 semanticVectorState=ready')
+    eq(readyStatus.activePendingSemanticEmbeddings, 0, 'ollama queue: 完成后 activePendingSemanticEmbeddings=0')
+    ok(readyStatus.memoryVectorStats?.count > 0, 'ollama queue: memoryVectorStats.count > 0',
+      readyStatus.memoryVectorStats)
+    eq(readyStatus.memoryVectorStats?.dim, 24, 'ollama queue: 24 维向量写入本地 store', readyStatus.memoryVectorStats)
+    ok(String(readyStatus.embedEndpoint).startsWith('local'),
+      'ollama queue: status embedEndpoint 以 local 开头', readyStatus.embedEndpoint)
+    ok(!String(readyStatus.embedEndpoint).startsWith('remote'),
+      'ollama queue: status embedEndpoint 不标为 remote', readyStatus.embedEndpoint)
+    eq((await queueMemory.recallAsync('ollama-rule', 'ollama-scope', { touch: false })).hasVector, true,
+      'ollama queue: 记忆完成后 hasVector=true')
+    ok(server.requests.length > 0 && server.requests.every((request) => request.headers.authorization === undefined),
+      'ollama queue: 所有本机请求不带 Authorization 头',
+      server.requests.map((request) => request.headers.authorization))
+
+    // 工作区跨进程索引：index-process 重建 EmbedProvider 后无需 API Key 生成向量并混合检索
+    const indexEmbed = new EmbedProvider({
+      provider: 'ollama',
+      baseURL: server.base,
+      cacheDir: path.join(root, 'index-cache'),
+    })
+    indexMemory = new DshMemory({
+      dataDir,
+      project: 'ollama-index',
+      embedProvider: indexEmbed,
+    })
+    const indexed = await indexMemory.indexWorkspaceAsync(ws, { budgetMs: 60000 })
+    eq(indexed.stoppedBy, 'done', 'ollama index: indexWorkspaceAsync 完成')
+    ok(indexed.indexed >= 1, 'ollama index: 无 API Key 索引工作区文件', indexed)
+    eq(indexed.failedFiles?.length ?? 0, 0, 'ollama index: 无失败文件', indexed.failedFiles)
+    const indexStatus = await indexMemory.statusAsync()
+    ok(indexStatus.vectorStats?.count > 0, 'ollama index: 工作区向量已生成', indexStatus.vectorStats)
+    ok(String(indexStatus.embedEndpoint).startsWith('local'),
+      'ollama index: embedEndpoint 以 local 开头', indexStatus.embedEndpoint)
+    const hybrid = await indexMemory.searchDetailed('ollama hybrid marker', 5, { domain: 'workspace', mode: 'hybrid' })
+    eq(hybrid.effectiveMode, 'hybrid', 'ollama index: 混合检索有效模式为 hybrid')
+    ok(hybrid.hits.some((hit) => norm(hit.meta?.file) === 'docs/ollama-note.md'),
+      'ollama index: 混合检索命中工作区文件', hybrid.hits.map((hit) => hit.meta?.file))
+    ok(hybrid.hits.some((hit) => hit.scoreBreakdown?.denseRank != null),
+      'ollama index: 命中包含 dense 排名', hybrid.hits.map((hit) => hit.scoreBreakdown))
+  } finally {
+    try { queueMemory?.close() } catch { /* ignore */ }
+    try { indexMemory?.close() } catch { /* ignore */ }
+    for (const server of servers) await server.close().catch(() => {})
+    restoreEnv()
+  }
+}
+
+// ---------------------------------------------------------------------------
 // runner
 // ---------------------------------------------------------------------------
 try {
@@ -2316,6 +2563,7 @@ try {
   await group('8. session-start-hook.mjs', testSessionHook)
   await group('9. DSH 插件与 MCP 工具契约', testToolContract)
   await group('10. Pluggable VectorBackend & QdrantVectorStore', testPluggableVectorBackend)
+  await group('11. 本机 Ollama / 回环 embedding', testOllamaLocalEmbeddings)
 } finally {
   console.log('\n================ TEST SUMMARY ================')
   for (const entry of groups) {
