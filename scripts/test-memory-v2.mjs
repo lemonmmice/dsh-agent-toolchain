@@ -25,8 +25,11 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { register } from 'node:module'
+import { Worker } from 'node:worker_threads'
 
 import { CompactVectorStore } from '../plugins/dsh-memory/lib/store.mjs'
+import { QdrantVectorStore, pointUuid } from '../plugins/dsh-memory/lib/qdrant-store.mjs'
+import { VECTOR_BACKENDS, resolveVectorBackendConfig, createVectorStore } from '../plugins/dsh-memory/lib/vector-backend.mjs'
 import { tokenizeForIndex, buildFtsQuery, looksLikeCodeQuery, estimateTokens } from '../plugins/dsh-memory/lib/tokenizer.mjs'
 import { splitIntoChunks, CHUNKER_VERSION } from '../plugins/dsh-memory/lib/chunker.mjs'
 import { EmbedProvider, similarity } from '../plugins/dsh-memory/lib/embed-provider.mjs'
@@ -142,6 +145,26 @@ class FailingEmbed extends FakeEmbed {
   async embed() { throw new Error('simulated embedding outage') }
 }
 
+/** 恒定向量 provider：让工作区与语义记忆的 dense 检索都能稳定命中，专门验证 Qdrant 跨进程链路。 */
+class ConstantEmbed {
+  constructor(dimensions = 8) {
+    this.mode = 'openai'
+    this.model = 'constant-embed-1'
+    this.baseURL = 'http://127.0.0.1:9/v1'
+    this.dimensions = dimensions
+    this.apiKey = 'test-key'
+    this.cacheDir = null
+    this.label = 'Constant (constant-embed-1)'
+  }
+  _vector() {
+    const out = new Array(this.dimensions).fill(0)
+    out[0] = 1
+    return out
+  }
+  async embed() { return this._vector() }
+  async embedBatch(texts) { return texts.map(() => this._vector()) }
+}
+
 /** 本地 mock embedding 服务：记录每个请求体，按 handler 生成响应。 */
 async function startEmbedServer(handler) {
   const requests = []
@@ -161,6 +184,50 @@ async function startEmbedServer(handler) {
     base,
     requests,
     close: () => new Promise((resolve) => server.close(resolve)),
+  }
+}
+
+/** 启动独立 worker_threads 里的 Mock Qdrant HTTP 服务，避免主线程 Atomics.wait 死锁。 */
+async function startQdrantMock() {
+  const worker = new Worker(new URL('./lib/qdrant-mock-worker.mjs', import.meta.url))
+  let closed = false
+  const ready = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('mock qdrant worker start timeout')), 10000)
+    worker.once('message', (message) => {
+      clearTimeout(timer)
+      if (message?.type === 'ready') resolve(message)
+      else reject(new Error('unexpected mock qdrant message'))
+    })
+    worker.once('error', (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+  })
+  const baseUrl = 'http://127.0.0.1:' + ready.port
+  const control = async (pathname, init) => {
+    const response = await fetch(baseUrl + pathname, init)
+    return response.json()
+  }
+  return {
+    baseUrl,
+    requests: () => control('/__mock/requests'),
+    state: () => control('/__mock/state'),
+    reset: () => control('/__mock/reset', { method: 'POST' }),
+    async close() {
+      if (closed) return
+      closed = true
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => { worker.terminate().finally(resolve) }, 3000)
+        worker.once('exit', () => {
+          clearTimeout(timer)
+          resolve()
+        })
+        try { worker.postMessage({ type: 'stop' }) } catch {
+          clearTimeout(timer)
+          resolve()
+        }
+      })
+    },
   }
 }
 
@@ -1751,6 +1818,491 @@ function startMcp(env) {
 }
 
 // ---------------------------------------------------------------------------
+// 10. Pluggable VectorBackend & QdrantVectorStore
+// ---------------------------------------------------------------------------
+async function testPluggableVectorBackend() {
+  const root = path.join(tempRoot, 'vector-backend')
+  fs.mkdirSync(root, { recursive: true })
+  const envKeys = [
+    'DSH_MEMORY_VECTOR_BACKEND',
+    'DSH_MEMORY_QDRANT_URL',
+    'DSH_MEMORY_QDRANT_API_KEY',
+    'DSH_MEMORY_QDRANT_COLLECTION_PREFIX',
+    'DSH_MEMORY_QDRANT_TIMEOUT_MS',
+    'DSH_NO_ENV_FALLBACK',
+  ]
+  const savedEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]))
+  const restoreEnv = () => {
+    for (const key of envKeys) {
+      if (savedEnv[key] === undefined) delete process.env[key]
+      else process.env[key] = savedEnv[key]
+    }
+  }
+  for (const key of envKeys) delete process.env[key]
+  process.env.DSH_NO_ENV_FALLBACK = '1'
+  const mock = await startQdrantMock()
+  const stores = []
+  const track = (store) => { stores.push(store); return store }
+  let e2eMemory = null
+  let embedServer = null
+  try {
+    // ---- 配置解析与工厂 ------------------------------------------------------
+    eq(Array.isArray(VECTOR_BACKENDS), true, 'backend: VECTOR_BACKENDS 是数组')
+    eq(Object.isFrozen(VECTOR_BACKENDS), true, 'backend: VECTOR_BACKENDS 已冻结')
+    eq(VECTOR_BACKENDS.join(','), 'dshvec,qdrant', 'backend: 支持 dshvec 与 qdrant')
+    const defaults = resolveVectorBackendConfig({})
+    eq(defaults.backend, 'dshvec', 'backend: 默认后端 dshvec')
+    eq(defaults.qdrantUrl, 'http://127.0.0.1:6333', 'backend: 默认 Qdrant 地址')
+    eq(defaults.qdrantApiKey, null, 'backend: 默认无 API key')
+    eq(defaults.qdrantCollectionPrefix, 'dsh_memory', 'backend: 默认集合前缀')
+    eq(defaults.qdrantTimeoutMs, 10000, 'backend: 默认超时 10000ms')
+    await throws(() => resolveVectorBackendConfig({ vectorBackend: 'weaviate' }),
+      /DSH_MEMORY_VECTOR_BACKEND must be dshvec or qdrant/, 'backend: 非法后端名抛 TypeError')
+
+    process.env.DSH_MEMORY_VECTOR_BACKEND = 'QDRANT'
+    process.env.DSH_MEMORY_QDRANT_URL = 'http://127.0.0.1:7777/'
+    process.env.DSH_MEMORY_QDRANT_API_KEY = 'env-key'
+    process.env.DSH_MEMORY_QDRANT_COLLECTION_PREFIX = 'env_prefix'
+    process.env.DSH_MEMORY_QDRANT_TIMEOUT_MS = '4321'
+    const fromEnv = resolveVectorBackendConfig({})
+    eq(fromEnv.backend, 'qdrant', 'backend: 环境变量大小写不敏感')
+    eq(fromEnv.qdrantUrl, 'http://127.0.0.1:7777/', 'backend: 读取 Qdrant URL 环境变量')
+    eq(fromEnv.qdrantApiKey, 'env-key', 'backend: 读取 Qdrant API key 环境变量')
+    eq(fromEnv.qdrantCollectionPrefix, 'env_prefix', 'backend: 读取集合前缀环境变量')
+    eq(fromEnv.qdrantTimeoutMs, 4321, 'backend: 读取超时环境变量')
+    const explicit = resolveVectorBackendConfig({
+      vectorBackend: 'DSHVEC',
+      qdrantUrl: 'http://127.0.0.1:8888',
+      qdrantApiKey: 'explicit-key',
+      qdrantCollectionPrefix: 'explicit_prefix',
+      qdrantTimeoutMs: 1234,
+    })
+    eq(explicit.backend, 'dshvec', 'backend: 显式参数优先于环境变量')
+    eq(explicit.qdrantUrl, 'http://127.0.0.1:8888', 'backend: 显式 URL 优先')
+    eq(explicit.qdrantApiKey, 'explicit-key', 'backend: 显式 API key 优先')
+    eq(explicit.qdrantCollectionPrefix, 'explicit_prefix', 'backend: 显式前缀优先')
+    eq(explicit.qdrantTimeoutMs, 1234, 'backend: 显式超时优先')
+    for (const key of envKeys) delete process.env[key]
+    process.env.DSH_NO_ENV_FALLBACK = '1'
+
+    const compact = track(createVectorStore({
+      vectorsDir: path.join(root, 'compact'),
+      namespace: 'ns',
+      quantized: false,
+      vectorBackend: 'dshvec',
+    }))
+    eq(compact.backend, 'dshvec', 'backend: createVectorStore 默认返回 dshvec 实例')
+    eq(compact.stats().backend, 'dshvec', 'backend: CompactVectorStore stats 兼容 backend 字段')
+    compact.upsertBatch([{ id: 'x', vector: [1, 0] }])
+    eq(compact.count(), 1, 'backend: dshvec 仍可正常写入与检索')
+    const qdrantFactory = track(createVectorStore({
+      vectorsDir: path.join(root, 'unused'),
+      namespace: 'proj/one',
+      quantized: false,
+      vectorBackend: 'qdrant',
+      qdrantUrl: mock.baseUrl,
+      qdrantCollectionPrefix: 'factory',
+      qdrantTimeoutMs: 5000,
+    }))
+    eq(qdrantFactory.backend, 'qdrant', 'backend: createVectorStore 返回 Qdrant 实例')
+    eq(qdrantFactory.collection, 'factory_proj_one', 'backend: 集合名清洗非法字符')
+
+    // ---- 任意 ID -> 确定性 UUID + 基础读写 ----------------------------------
+    await mock.reset()
+    const store = track(new QdrantVectorStore({
+      url: mock.baseUrl + '/',
+      apiKey: 'test-key',
+      collectionPrefix: 'basic',
+      namespace: 'ns',
+      timeoutMs: 5000,
+    }))
+    eq(store.backend, 'qdrant', 'qdrant: backend 属性')
+    eq(store.baseURL, mock.baseUrl, 'qdrant: baseURL 去掉末尾斜杠')
+    eq(store.collection, 'basic_ns', 'qdrant: 集合名')
+    eq(store.quantized, false, 'qdrant: quantized 默认 false')
+
+    const rawId = 'file:C:\\repo\\a.cs#0'
+    const rawUuid = pointUuid(rawId)
+    eq(pointUuid(rawId), rawUuid, 'qdrant: pointUuid 对同一 ID 确定性')
+    ok(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(rawUuid),
+      'qdrant: pointUuid 是 version=5 / RFC4122 variant 的标准 UUID', rawUuid)
+    ok(pointUuid('another-id') !== rawUuid, 'qdrant: 不同 ID 映射不同 UUID')
+
+    eq(store.count(), 0, 'qdrant: 空集合 count=0')
+    eq(store.ids().length, 0, 'qdrant: 空集合 ids=[]')
+    eq(store.countPrefix('file:'), 0, 'qdrant: 空集合 countPrefix=0')
+    eq(store.search([1, 0], 5).length, 0, 'qdrant: 空集合 search=[]')
+    const emptyStats = store.stats()
+    eq(emptyStats.backend, 'qdrant', 'qdrant: 空集合 stats.backend')
+    eq(emptyStats.count, 0, 'qdrant: 空集合 stats.count')
+    eq(emptyStats.dim, 0, 'qdrant: 空集合 stats.dim')
+    eq(emptyStats.quantized, false, 'qdrant: 空集合 stats.quantized')
+    eq(emptyStats.tombstones, 0, 'qdrant: 空集合 stats.tombstones')
+    eq(emptyStats.memoryBytes, 0, 'qdrant: 空集合 stats.memoryBytes')
+    eq(emptyStats.diskBytes, 0, 'qdrant: 空集合 stats.diskBytes')
+    eq(emptyStats.loadMs, 0, 'qdrant: 空集合 stats.loadMs')
+    eq(emptyStats.collection, store.collection, 'qdrant: stats.collection')
+    eq(emptyStats.endpoint, new URL(mock.baseUrl).origin, 'qdrant: stats.endpoint')
+
+    store.upsertBatch([
+      { id: rawId, vector: [3, 4] },
+      { id: 'plain', vector: [1, 0] },
+    ])
+    eq(store.count(), 2, 'qdrant: 写入后 count=2')
+    const storedIds = store.ids()
+    ok(storedIds.includes(rawId) && storedIds.includes('plain'), 'qdrant: ids 还原原始字符串 ID', storedIds)
+    const stateAfterWrite = await mock.state()
+    const collectionState = stateAfterWrite[store.collection]
+    ok(Boolean(collectionState), 'qdrant: 集合已创建')
+    const storedRaw = collectionState.points.find((point) => point.payload?.raw_id === rawId)
+    ok(Boolean(storedRaw), 'qdrant: 远端存在 raw_id 对应的点')
+    eq(storedRaw?.id, rawUuid, 'qdrant: 写入使用确定性 UUID 作为 Point ID')
+    eq(storedRaw?.payload?.file_prefix, 'file:C:\\repo\\a.cs#', 'qdrant: payload.file_prefix 截取到第一个 #')
+    eq(storedRaw?.payload?.is_zero, false, 'qdrant: 非零向量 payload.is_zero=false')
+    near(storedRaw?.vector?.[0], 0.6, 1e-6, 'qdrant: 写入前本地 L2 归一化 x')
+    near(storedRaw?.vector?.[1], 0.8, 1e-6, 'qdrant: 写入前本地 L2 归一化 y')
+    const basicRequests = await mock.requests()
+    ok(basicRequests.some((request) => request.method === 'PUT' && request.path === '/collections/basic_ns'),
+      'qdrant: 懒创建集合')
+    ok(basicRequests.some((request) => request.path === '/collections/basic_ns/index' && request.body?.field_name === 'raw_id'),
+      'qdrant: 创建 raw_id keyword 索引')
+    ok(basicRequests.some((request) => request.path === '/collections/basic_ns/index' && request.body?.field_name === 'file_prefix'),
+      'qdrant: 创建 file_prefix keyword 索引')
+    ok(basicRequests.every((request) => request.headers?.['api-key'] === 'test-key'),
+      'qdrant: 所有请求携带 api-key 请求头')
+    const scored = store.search([6, 8], 2)
+    eq(scored[0].id, rawId, 'qdrant: 余弦检索排序第一命中 rawId')
+    near(scored[0].score, 1, 1e-6, 'qdrant: 余弦归一化得分接近 1')
+    eq(scored[1].id, 'plain', 'qdrant: 余弦检索排序第二命中 plain')
+
+    // ---- 零向量 / NaN / 维度校验 ---------------------------------------------
+    store.upsertBatch([{ id: 'zero', vector: [0, 0] }])
+    const withZero = store.search([6, 8], 3)
+    const zeroHit = withZero.find((hit) => hit.id === 'zero')
+    ok(Boolean(zeroHit), 'qdrant: 零向量可写入并返回')
+    eq(zeroHit?.score, 0, 'qdrant: 零向量命中得分强制为 0')
+    eq(store.search([0, 0], 3).every((hit) => hit.score === 0), true, 'qdrant: 零查询全部得分 0')
+    const zeroPoint = (await mock.state())[store.collection].points.find((point) => point.payload?.raw_id === 'zero')
+    eq(zeroPoint?.payload?.is_zero, true, 'qdrant: 零向量 payload.is_zero=true')
+    eq(zeroPoint?.vector?.every((value) => value === 0), true, 'qdrant: 零向量仍写入全 0 数组')
+    const beforeRejected = store.count()
+    await throws(() => store.upsertBatch([{ id: 'bad-nan', vector: [1, Number.NaN] }]),
+      /non-finite|NaN/i, 'qdrant: NaN 向量被拒绝')
+    await throws(() => store.upsertBatch([{ id: 'bad-inf', vector: [1, Number.POSITIVE_INFINITY] }]),
+      /non-finite|Infinity/i, 'qdrant: Infinity 向量被拒绝')
+    await throws(() => store.upsertBatch([{ id: 'bad-f32', vector: [1e39, 0] }]),
+      /non-finite|f32/i, 'qdrant: 超出 f32 上界的向量被拒绝')
+    await throws(() => store.upsertBatch([{ id: 'bad-empty', vector: [] }]),
+      /must not be empty/i, 'qdrant: 空向量被拒绝')
+    await throws(() => store.upsertBatch([{ id: 'bad-type', vector: 'not-vector' }]),
+      /must be an array/i, 'qdrant: 非数组向量被拒绝')
+    await throws(() => store.search([Number.NaN, 1], 1),
+      /non-finite|NaN/i, 'qdrant: NaN 查询被拒绝')
+    eq(store.count(), beforeRejected, 'qdrant: 被拒绝的写入不改变远端状态')
+    await throws(() => store.upsertBatch([
+      { id: 'dim-a', vector: [1, 0] },
+      { id: 'dim-b', vector: [1, 0, 0] },
+    ]), /dimension/i, 'qdrant: 同批维度不一致抛 RangeError')
+    eq(store.count(), beforeRejected, 'qdrant: 同批校验失败不部分写入')
+    await throws(() => store.upsertBatch([{ id: 'dim-c', vector: [1, 0, 0] }]),
+      /dimension/i, 'qdrant: 与集合已有维度不一致抛 RangeError')
+    eq(store.search([6, 8], 1)[0].id, rawId, 'qdrant: 维度校验失败后已有数据仍可检索')
+
+    // replacePrefix 校验必须在删除之前完成
+    store.upsertBatch([{ id: 'file:atomic#0', vector: [1, 0] }])
+    await throws(() => store.replacePrefix('file:atomic#', [{ id: 'file:atomic#0', vector: [1, 0, 0] }]),
+      /dimension/i, 'qdrant: replacePrefix 维度不一致抛 RangeError')
+    eq(store.countPrefix('file:atomic#'), 1, 'qdrant: replacePrefix 校验失败不删除旧前缀')
+    await throws(() => store.replacePrefix('file:atomic#', [{ id: 'file:wrong#0', vector: [1, 0] }]),
+      /does not start with prefix/i, 'qdrant: replacePrefix 拒绝不在前缀内的 id')
+    eq(store.countPrefix('file:atomic#'), 1, 'qdrant: id 前缀校验失败不删除旧前缀')
+
+    // ---- allowedIds Payload 前置过滤 -----------------------------------------
+    const filterStore = track(new QdrantVectorStore({
+      url: mock.baseUrl,
+      collectionPrefix: 'filter',
+      namespace: 'ns',
+      timeoutMs: 5000,
+    }))
+    filterStore.upsertBatch([
+      { id: 'a', vector: [1, 0, 0] },
+      { id: 'b', vector: [1, 0.1, 0] },
+      { id: 'c', vector: [1, 0.2, 0] },
+    ])
+    const allowed = filterStore.search([1, 0, 0], 3, { allowedIds: ['c', 'a'] })
+    eq(allowed.map((hit) => hit.id).sort().join(','), 'a,c', 'qdrant: allowedIds 前置过滤只返回允许的 ID')
+    eq(filterStore.search([1, 0, 0], 3, { allowedIds: [] }).length, 0, 'qdrant: allowedIds=[] 直接返回空')
+    eq(filterStore.search([1, 0, 0], 3, { allowedIds: ['missing'] }).length, 0, 'qdrant: allowedIds 不存在 ID 返回空')
+    await throws(() => filterStore.search([1, 0, 0], 3, { allowedIds: 'a' }),
+      /allowedIds must be an array/i, 'qdrant: allowedIds 非数组被拒绝')
+    await throws(() => filterStore.search([1, 0, 0], 3, { allowedIds: [1] }),
+      /allowedIds entries must be strings/i, 'qdrant: allowedIds 非字符串条目被拒绝')
+    const filterRequests = await mock.requests()
+    const filteredSearch = filterRequests.filter((request) =>
+      request.path.startsWith('/collections/filter_ns/points/search')).at(-1)
+    eq(filteredSearch?.body?.filter?.must?.[0]?.key, 'raw_id', 'qdrant: search 带 raw_id Payload Filter')
+    eq(Array.isArray(filteredSearch?.body?.filter?.must?.[0]?.match?.any), true,
+      'qdrant: search Filter 使用 match.any')
+
+    // ---- MMR 多样性重排 ------------------------------------------------------
+    const mmrStore = track(new QdrantVectorStore({
+      url: mock.baseUrl,
+      collectionPrefix: 'mmr',
+      namespace: 'ns',
+      timeoutMs: 5000,
+    }))
+    mmrStore.upsertBatch([
+      { id: 'a1', vector: [1, 0, 0, 0] },
+      { id: 'a2', vector: [0.99, 0.1, 0, 0] },
+      { id: 'b', vector: [0.707, 0, 0.707, 0] },
+    ])
+    const plainMmr = mmrStore.search([0.7, 0.7, 0, 0], 2)
+    eq(plainMmr.map((hit) => hit.id).join(','), 'a2,a1', 'qdrant: 无 MMR 时近重复向量占据前二')
+    const diverse = mmrStore.search([0.7, 0.7, 0, 0], 2, { mmrLambda: 0.5 })
+    eq(diverse[0].id, 'a2', 'qdrant: MMR 首个结果固定为最相关项')
+    eq(diverse[1].id, 'b', 'qdrant: MMR 用多样性项挤掉近重复项')
+    const mmrRequests = await mock.requests()
+    const mmrSearch = mmrRequests.filter((request) =>
+      request.path.startsWith('/collections/mmr_ns/points/search')).find((request) =>
+      request.body?.with_vector === true)
+    eq(mmrSearch?.body?.with_vector, true, 'qdrant: MMR 搜索请求 with_vector=true')
+    eq(mmrSearch?.body?.limit, 8, 'qdrant: MMR 候选数 max(limit*4, limit)')
+    const allMmr = mmrStore.search([0.7, 0.7, 0, 0], 3)
+    const bScore = allMmr.find((hit) => hit.id === 'b')?.score
+    near(diverse[1].score, bScore, 1e-9, 'qdrant: MMR 返回值保留原始 score')
+
+    // ---- 前缀 / 批量删除 / replacePrefix / clear ------------------------------
+    const prefixStore = track(new QdrantVectorStore({
+      url: mock.baseUrl,
+      collectionPrefix: 'prefix',
+      namespace: 'ns',
+      timeoutMs: 5000,
+    }))
+    prefixStore.upsertBatch([
+      { id: 'file:a#0', vector: [1, 0] },
+      { id: 'file:a#1', vector: [0, 1] },
+      { id: 'file:b#0', vector: [1, 1] },
+      { id: 'doc/one', vector: [1, 0] },
+      { id: 'doc/two', vector: [0, 1] },
+      { id: 'other', vector: [1, 1] },
+    ])
+    eq(prefixStore.countPrefix('file:a#'), 2, 'qdrant: countPrefix 标准文件前缀')
+    eq(prefixStore.countPrefix('doc/'), 2, 'qdrant: countPrefix 通用前缀')
+    eq(prefixStore.ids().length, 6, 'qdrant: ids 返回全部活跃 ID')
+    const beforeFileRemove = (await mock.requests()).length
+    eq(prefixStore.removePrefix('file:a#'), 2, 'qdrant: removePrefix 标准文件前缀返回删除数')
+    const fileRemoveRequests = (await mock.requests()).slice(beforeFileRemove)
+    const fileDelete = fileRemoveRequests.find((request) =>
+      request.method === 'POST' && request.path.startsWith('/collections/prefix_ns/points/delete'))
+    eq(fileDelete?.body?.filter?.must?.[0]?.key, 'file_prefix', 'qdrant: 文件前缀走 file_prefix Filter')
+    eq(fileDelete?.body?.filter?.must?.[0]?.match?.value, 'file:a#', 'qdrant: 文件前缀 Filter 精确匹配')
+    eq(prefixStore.countPrefix('file:a#'), 0, 'qdrant: 文件前缀删除后计数为 0')
+
+    const beforeDocRemove = (await mock.requests()).length
+    eq(prefixStore.removePrefix('doc/'), 2, 'qdrant: removePrefix 通用前缀返回删除数')
+    const docRemoveRequests = (await mock.requests()).slice(beforeDocRemove)
+    ok(docRemoveRequests.some((request) =>
+      request.method === 'POST' && request.path.startsWith('/collections/prefix_ns/points/scroll')),
+      'qdrant: 通用前缀通过 scroll 筛出 raw_id')
+    const docDelete = docRemoveRequests.find((request) =>
+      request.method === 'POST' && request.path.startsWith('/collections/prefix_ns/points/delete'))
+    eq(docDelete?.body?.points?.length, 2, 'qdrant: 通用前缀按 UUID 批量删除')
+    ok(docDelete?.body?.points?.every((id) =>
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)),
+      'qdrant: 删除请求使用 UUID 而非原始字符串 ID')
+    eq(prefixStore.removeIds(['other']), 1, 'qdrant: removeIds 返回删除数')
+    eq(prefixStore.count(), 1, 'qdrant: 多轮删除后只剩 1 条')
+    await throws(() => prefixStore.removeIds(['ok', 1]), /Memory id must be a string/i,
+      'qdrant: removeIds 校验 ID 为字符串')
+    eq(prefixStore.replacePrefix('file:b#', [{ id: 'file:b#1', vector: [0, 1] }]), 1,
+      'qdrant: replacePrefix 返回写入数')
+    eq(prefixStore.countPrefix('file:b#'), 1, 'qdrant: replacePrefix 替换后前缀计数正确')
+    ok(prefixStore.ids().includes('file:b#1') && !prefixStore.ids().includes('file:b#0'),
+      'qdrant: replacePrefix 替换旧点')
+    prefixStore.clear()
+    eq(prefixStore.count(), 0, 'qdrant: clear 后 count=0')
+    eq(prefixStore.ids().length, 0, 'qdrant: clear 后 ids=[]')
+    eq(prefixStore.countPrefix(''), 0, 'qdrant: clear 后 countPrefix=0')
+    eq(prefixStore.search([1, 0], 5).length, 0, 'qdrant: clear 后 search=[]')
+    const clearedStats = prefixStore.stats()
+    eq(clearedStats.backend, 'qdrant', 'qdrant: clear 后 stats.backend')
+    eq(clearedStats.count, 0, 'qdrant: clear 后 stats.count')
+    eq(clearedStats.dim, 0, 'qdrant: clear 后 stats.dim')
+    prefixStore.clear()
+    ok(true, 'qdrant: clear 对不存在的集合忽略 404')
+
+    // ---- 批处理事务 ----------------------------------------------------------
+    const batchStore = track(new QdrantVectorStore({
+      url: mock.baseUrl,
+      collectionPrefix: 'batch',
+      namespace: 'ns',
+      timeoutMs: 5000,
+    }))
+    batchStore.beginBatch({ flushEvery: 100 })
+    batchStore.upsertBatch([{ id: 'b1', vector: [1, 0] }])
+    eq(batchStore.count(), 0, 'qdrant batch: flush 前读操作看不到未提交队列')
+    batchStore.abortBatch()
+    eq(batchStore.count(), 0, 'qdrant batch: abortBatch 丢弃未提交批次')
+    const abortRequests = await mock.requests()
+    ok(!abortRequests.some((request) => request.method === 'PUT'
+      && request.path.startsWith('/collections/batch_ns/points')), 'qdrant batch: abort 不写远端')
+    batchStore.beginBatch({ flushEvery: 2 })
+    batchStore.upsertBatch([{ id: 'b1', vector: [1, 0] }])
+    eq(batchStore.count(), 0, 'qdrant batch: 未达阈值不自动 flush')
+    batchStore.upsertBatch([{ id: 'b2', vector: [0, 1] }])
+    eq(batchStore.count(), 2, 'qdrant batch: 累计权重达到 flushEvery 自动 flush')
+    batchStore.upsertBatch([{ id: 'b3', vector: [1, 1] }])
+    eq(batchStore.count(), 2, 'qdrant batch: 剩余操作仍在内存队列')
+    batchStore.endBatch()
+    eq(batchStore.count(), 3, 'qdrant batch: endBatch flush 剩余队列')
+    batchStore.beginBatch({ flushEvery: 10 })
+    await throws(() => batchStore.upsertBatch([{ id: 'b4', vector: [1, 0, 0] }]),
+      /dimension/i, 'qdrant batch: 批内维度不一致立即拒绝')
+    batchStore.abortBatch()
+    eq(batchStore.count(), 3, 'qdrant batch: 失败批次不污染远端')
+
+    // ---- quantized 创建体与 apiKey 透传 ---------------------------------------
+    const quantStore = track(new QdrantVectorStore({
+      url: mock.baseUrl,
+      apiKey: 'qdrant-mock-key',
+      collectionPrefix: 'quant',
+      namespace: 'ns',
+      quantized: true,
+      timeoutMs: 5000,
+    }))
+    const beforeQuant = (await mock.requests()).length
+    quantStore.upsertBatch([{ id: 'q1', vector: [1, 0] }])
+    const quantRequests = (await mock.requests()).slice(beforeQuant)
+    const createCollection = quantRequests.find((request) =>
+      request.method === 'PUT' && request.path === '/collections/quant_ns')
+    eq(createCollection?.body?.vectors?.size, 2, 'qdrant quantized: 集合维度正确')
+    eq(createCollection?.body?.vectors?.distance, 'Cosine', 'qdrant quantized: 距离 Cosine')
+    eq(createCollection?.body?.quantization_config?.scalar?.type, 'int8',
+      'qdrant quantized: 请求体含 int8 标量量化配置')
+    eq(createCollection?.body?.quantization_config?.scalar?.quantile, 0.99,
+      'qdrant quantized: quantile=0.99')
+    eq(createCollection?.body?.quantization_config?.scalar?.always_ram, true,
+      'qdrant quantized: always_ram=true')
+    const quantIndexes = quantRequests.filter((request) => request.path === '/collections/quant_ns/index')
+    ok(quantIndexes.some((request) => request.body?.field_name === 'raw_id'
+      && request.body?.field_schema === 'keyword'), 'qdrant quantized: raw_id keyword 索引')
+    ok(quantIndexes.some((request) => request.body?.field_name === 'file_prefix'
+      && request.body?.field_schema === 'keyword'), 'qdrant quantized: file_prefix keyword 索引')
+    ok(quantRequests.every((request) => request.headers?.['api-key'] === 'qdrant-mock-key'),
+      'qdrant quantized: apiKey 透传到所有请求')
+    eq(quantStore.stats().collection, 'quant_ns', 'qdrant quantized: stats.collection')
+    eq(quantStore.stats().quantized, true, 'qdrant quantized: stats.quantized')
+
+    for (const item of stores) {
+      try { item.close?.() } catch { /* ignore */ }
+    }
+    stores.length = 0
+
+    // ---- DshMemory 在 qdrant 后端下的跨进程完整闭环 ---------------------------
+    await mock.reset()
+    const e2eRoot = path.join(root, 'e2e')
+    const ws = path.join(e2eRoot, 'ws')
+    const dataDir = path.join(e2eRoot, 'data')
+    fs.mkdirSync(path.join(ws, 'code'), { recursive: true })
+    writeFile(ws, 'code/sample.js', [
+      'export function qdrantHybridMarker() {',
+      "  return 'alpha';",
+      '}',
+    ].join('\n'))
+    embedServer = await startEmbedServer((req, res, body) => {
+      const inputs = Array.isArray(body?.input) ? body.input : [body?.input]
+      const data = inputs.map((_, index) => ({
+        index,
+        embedding: [1, 0, 0, 0, 0, 0, 0, 0],
+      }))
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ data }))
+    })
+    const constantEmbed = new ConstantEmbed()
+    // index-process 会按 embedProvider 的配置重建 EmbedProvider，因此这里指向本地 mock embedding 服务。
+    constantEmbed.baseURL = embedServer.base
+    // 先用默认 dshvec 建完索引，再在同一 dataDir 切换到 qdrant，验证 _configFingerprint 不会误跳过文件。
+    const localFirst = new DshMemory({
+      dataDir,
+      project: 'qdrant_e2e',
+      embedProvider: constantEmbed,
+      vectorBackend: 'dshvec',
+    })
+    try {
+      const firstIndexed = await localFirst.indexWorkspaceAsync(ws, { budgetMs: 60000 })
+      eq(firstIndexed.indexed, 1, 'qdrant e2e: 先用 dshvec 索引 1 个文件')
+    } finally {
+      localFirst.close()
+    }
+    e2eMemory = new DshMemory({
+      dataDir,
+      project: 'qdrant_e2e',
+      embedProvider: constantEmbed,
+      vectorBackend: 'qdrant',
+      qdrantUrl: mock.baseUrl,
+      qdrantApiKey: 'e2e-key',
+      qdrantCollectionPrefix: 'e2e',
+      qdrantTimeoutMs: 5000,
+    })
+    eq(e2eMemory.vectorConfig.backend, 'qdrant', 'qdrant e2e: DshMemory 保存解析后的 vectorConfig')
+    const workspaceCollection = 'e2e_qdrant_e2e'
+    const memoryCollection = 'e2e__memories'
+    const indexed = await e2eMemory.indexWorkspaceAsync(ws, { budgetMs: 60000 })
+    eq(indexed.stoppedBy, 'done', 'qdrant e2e: indexWorkspaceAsync 完成')
+    ok(indexed.indexed >= 1, 'qdrant e2e: 索引了工作区文件', indexed)
+    const afterIndex = await mock.state()
+    ok((afterIndex[workspaceCollection]?.points?.length ?? 0) > 0,
+      'qdrant e2e: 代码分块向量写入 Qdrant 工作区集合')
+    const saved = await e2eMemory.rememberAsync('qdrant-rule', 'qdrant hybrid marker alpha rule', 'qdrant-scope', {
+      kind: 'procedural',
+      memoryClass: 'semantic',
+      confidence: 0.9,
+      evidence: 'qdrant e2e test',
+    })
+    eq(saved.memoryClass, 'semantic', 'qdrant e2e: rememberAsync 保存 semantic 记忆')
+    eq(saved.hasVector, false, 'qdrant e2e: semantic 记忆先落 SQLite 等待向量化')
+    const vectorized = await e2eMemory.processPendingSemanticEmbeddingsAsync({ limit: 10, budgetMs: 10000 })
+    ok(vectorized.processed >= 1 && vectorized.failed === 0,
+      'qdrant e2e: processPendingSemanticEmbeddingsAsync 向量化入 Qdrant', vectorized)
+    const afterVectorize = await mock.state()
+    ok((afterVectorize[memoryCollection]?.points ?? []).some((point) => point.payload?.raw_id === saved.id),
+      'qdrant e2e: 记忆向量写入 Qdrant 记忆集合')
+    const found = await e2eMemory.searchDetailed('qdrant hybrid marker', 5, {
+      domain: 'all',
+      pathPrefix: 'code',
+      scope: 'qdrant-scope',
+      mode: 'hybrid',
+    })
+    ok(found.hits.some((hit) => hit.sourceType === 'workspace' && norm(hit.meta.file) === 'code/sample.js'),
+      'qdrant e2e: 混合检索命中代码分块', found.hits.map((hit) => [hit.sourceType, hit.meta?.file, hit.memory?.key]))
+    ok(found.hits.some((hit) => hit.sourceType === 'memory' && hit.memory?.key === 'qdrant-rule'),
+      'qdrant e2e: 混合检索同时命中语义记忆', found.hits.map((hit) => [hit.sourceType, hit.meta?.file, hit.memory?.key]))
+    const forgotten = await e2eMemory.forgetAsync('qdrant-rule', 'qdrant-scope')
+    ok(forgotten.deleted >= 1, 'qdrant e2e: forgetAsync 归档语义记忆', forgotten)
+    const afterForget = await mock.state()
+    ok(!(afterForget[memoryCollection]?.points ?? []).some((point) => point.payload?.raw_id === saved.id),
+      'qdrant e2e: forgetAsync 清理 Qdrant 记忆向量')
+    const status = await e2eMemory.statusAsync()
+    eq(status.storageEngine, 'sqlite-fts5+qdrant', 'qdrant e2e: statusAsync storageEngine')
+    eq(status.vectorBackend, 'qdrant', 'qdrant e2e: statusAsync vectorBackend')
+    ok(String(status.vectorEndpoint || '').startsWith('local (http://127.0.0.1:'),
+      'qdrant e2e: 本地回环 Qdrant 标记为 local endpoint', status.vectorEndpoint)
+    eq(status.vectorStats?.backend, 'qdrant', 'qdrant e2e: vectorStats.backend=qdrant')
+    ok(status.vectorStats?.count > 0, 'qdrant e2e: 工作区向量统计 > 0')
+    eq(status.memoryVectorStats?.count, 0, 'qdrant e2e: forget 后记忆向量统计归零')
+  } finally {
+    try { e2eMemory?.close() } catch { /* ignore */ }
+    for (const item of stores) {
+      try { item.close?.() } catch { /* ignore */ }
+    }
+    await sleep(200)
+    try { await embedServer?.close() } catch { /* ignore */ }
+    await mock.close()
+    restoreEnv()
+  }
+}
+
+// ---------------------------------------------------------------------------
 // runner
 // ---------------------------------------------------------------------------
 try {
@@ -1763,6 +2315,7 @@ try {
   await group('7. DshMemory 端到端', testDshMemory)
   await group('8. session-start-hook.mjs', testSessionHook)
   await group('9. DSH 插件与 MCP 工具契约', testToolContract)
+  await group('10. Pluggable VectorBackend & QdrantVectorStore', testPluggableVectorBackend)
 } finally {
   console.log('\n================ TEST SUMMARY ================')
   for (const entry of groups) {
@@ -1784,4 +2337,3 @@ try {
   }
   if (failures > 0) process.exitCode = 1
 }
-

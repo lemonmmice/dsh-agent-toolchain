@@ -200,6 +200,7 @@ function compactItems(items) {
 
 export class CompactVectorStore {
   constructor(dir, namespace = 'default', { quantized = false } = {}) {
+    this.backend = 'dshvec'
     this.namespace = namespace
     this.dir = dir
     this.file = path.join(dir, namespace + '.dshvec')
@@ -322,5 +323,5 @@ export class CompactVectorStore {
     return this._ensure().search(query, limit, allowed, lambda).map(({ id, score }) => ({ id, score }))
   }
 
-  stats() { return this._ensure().stats() }
+  stats() { return { ...this._ensure().stats(), backend: 'dshvec' } }
 }

@@ -120,6 +120,7 @@ Set `memoryClass` to `fact` or `semantic`. By default, `convention` and `procedu
 | --- | --- | --- |
 | `DSH_MEMORY_EMBED_PROVIDER` | Local BM25 | Workspace chunks with file metadata and workspace queries |
 | `DSH_MEMORY_SEMANTIC_EMBED_PROVIDER` | Local BM25 | Saved semantic text, including eligible older entries, and memory queries |
+| `DSH_MEMORY_VECTOR_BACKEND` | `dshvec` (local file) | When set to `qdrant`, normalized vectors and chunk/memory IDs are stored in Qdrant (`DSH_MEMORY_QDRANT_URL`, optional `DSH_MEMORY_QDRANT_API_KEY` and `DSH_MEMORY_QDRANT_COLLECTION_PREFIX`); raw text remains in local SQLite |
 
 Both accept `bigram`, `minimax` or `openai-compatible`. Set the corresponding credential in your environment. MiniMax uses `MINIMAX_CN_API_KEY`. OpenAI-compatible endpoints use `DSH_MEMORY_EMBED_API_KEY` or `OPENAI_API_KEY`. Base URL and model overrides are shared across providers. Check both routes before processing pending records. A combined search can send a query to both providers. Use `mode=bm25` for local search.
 

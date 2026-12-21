@@ -38,6 +38,11 @@ process.on("message", async (message) => {
         project: config.project,
         embedProvider: embed,
         quantized: config.quantized,
+        vectorBackend: config.vectorBackend,
+        qdrantUrl: config.qdrantUrl,
+        qdrantApiKey: config.qdrantApiKey,
+        qdrantCollectionPrefix: config.qdrantCollectionPrefix,
+        qdrantTimeoutMs: config.qdrantTimeoutMs,
       });
       configuration = identity;
     }

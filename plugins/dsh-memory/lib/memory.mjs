@@ -31,6 +31,7 @@ import { buildProducer } from "../../../lib/failure-provenance.mjs";
 import { createWorkerService } from "../../../lib/worker-service.mjs";
 import { createProcessService } from "../../../lib/process-service.mjs";
 import { checkTaskCancellation } from "../../../lib/process-cancellation.mjs";
+import { resolveVectorBackendConfig } from "./vector-backend.mjs";
 
 const SKIP = new Set([".git", "node_modules", "bin", "obj", ".vs", "dist", ".venv", "packages", ".memory"]);
 
@@ -558,7 +559,18 @@ export function chunkEmbeddingText(relPath, chunk) {
 }
 
 export class DshMemory {
-  constructor({ dataDir = null, project = "default", embedProvider = null, memoryEmbedProvider = null, quantized = undefined } = {}) {
+  constructor({
+    dataDir = null,
+    project = "default",
+    embedProvider = null,
+    memoryEmbedProvider = null,
+    quantized = undefined,
+    vectorBackend,
+    qdrantUrl,
+    qdrantApiKey,
+    qdrantCollectionPrefix,
+    qdrantTimeoutMs,
+  } = {}) {
     this.dataDir = dataDir || defaultDataDir();
     this.project = project;
     // 量化开关的优先级：显式参数 > 环境变量 > 关闭。
@@ -568,10 +580,23 @@ export class DshMemory {
       cacheDir: path.join(this.dataDir, ".cache"),
       provider: process.env.DSH_MEMORY_SEMANTIC_EMBED_PROVIDER || "bigram",
     });
+    // 解析并固定向量后端配置，后续 storage / read / write / index 子进程共用同一份。
+    this.vectorConfig = resolveVectorBackendConfig({
+      vectorBackend,
+      qdrantUrl,
+      qdrantApiKey,
+      qdrantCollectionPrefix,
+      qdrantTimeoutMs,
+    });
     this.storage = new MemoryStorageV2({
       dataDir: this.dataDir,
       project: this.project,
       quantized: this.quantized,
+      vectorBackend: this.vectorConfig.backend,
+      qdrantUrl: this.vectorConfig.qdrantUrl,
+      qdrantApiKey: this.vectorConfig.qdrantApiKey,
+      qdrantCollectionPrefix: this.vectorConfig.qdrantCollectionPrefix,
+      qdrantTimeoutMs: this.vectorConfig.qdrantTimeoutMs,
     });
     // 旧 KV 的无损导入只做一次：失败/无旧库都不影响新库可用性。
     try {
@@ -584,19 +609,28 @@ export class DshMemory {
     this.indexProcess = null;
   }
 
-  /** 配置指纹：切块版本 + 上下文嵌入版本 + 项目 + embedding 端点/模型/维度。任一变化都必须重嵌入。 */
+  /**
+   * 配置指纹：切块版本 + 上下文嵌入版本 + 项目 + embedding 端点/模型/维度（非默认向量后端时追加后端标识）。
+   * 默认 dshvec 保持原 7 元组不变以兼容既有增量快照；切换到 qdrant 或更换 Qdrant 地址/前缀时自动重索引写入目标向量库。
+   */
   _configFingerprint() {
-    return createHash("sha256")
-      .update(JSON.stringify([
-        CHUNKER_VERSION,
-        "ctx-embed/1",
-        this.project,
-        this.embed.mode ?? null,
-        this.embed.model ?? null,
-        this.embed.baseURL ?? null,
-        this.embed.dimensions ?? null,
-      ]))
-      .digest("hex");
+    const identity = [
+      CHUNKER_VERSION,
+      "ctx-embed/1",
+      this.project,
+      this.embed.mode ?? null,
+      this.embed.model ?? null,
+      this.embed.baseURL ?? null,
+      this.embed.dimensions ?? null,
+    ];
+    if (this.vectorConfig.backend !== "dshvec") {
+      identity.push(
+        this.vectorConfig.backend,
+        new URL(this.vectorConfig.qdrantUrl).origin,
+        this.vectorConfig.qdrantCollectionPrefix,
+      );
+    }
+    return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
   }
 
   /**
@@ -1339,7 +1373,18 @@ export class DshMemory {
   writeService() {
     if (!this.writeProcess) {
       this.writeProcess = createProcessService(new URL("./write-process.mjs", import.meta.url), {
-        args: [this.dataDir, this.project, this.quantized ? "1" : "0"],
+        args: [
+          this.dataDir,
+          this.project,
+          this.quantized ? "1" : "0",
+          JSON.stringify({
+            vectorBackend: this.vectorConfig.backend,
+            qdrantUrl: this.vectorConfig.qdrantUrl,
+            qdrantApiKey: this.vectorConfig.qdrantApiKey,
+            qdrantCollectionPrefix: this.vectorConfig.qdrantCollectionPrefix,
+            qdrantTimeoutMs: this.vectorConfig.qdrantTimeoutMs,
+          }),
+        ],
       });
     }
     return this.writeProcess;
@@ -1361,6 +1406,11 @@ export class DshMemory {
       baseURL: this.embed.baseURL,
       dimensions: this.embed.dimensions ?? null,
       quantized: this.quantized,
+      vectorBackend: this.vectorConfig.backend,
+      qdrantUrl: this.vectorConfig.qdrantUrl,
+      qdrantApiKey: this.vectorConfig.qdrantApiKey,
+      qdrantCollectionPrefix: this.vectorConfig.qdrantCollectionPrefix,
+      qdrantTimeoutMs: this.vectorConfig.qdrantTimeoutMs,
     };
     const callOptions = { budgetMs, concurrency: options.concurrency, maxFileBytes: options.maxFileBytes, force: options.force === true };
     return (await this.indexProcess.call({ config, path: root, options: callOptions }, { deadlineMs: budgetMs + 60000 })).value;
@@ -1369,7 +1419,16 @@ export class DshMemory {
   readService() {
     if (!this.readWorker) {
       this.readWorker = createWorkerService(new URL("./read-worker.mjs", import.meta.url), {
-        workerData: { dataDir: this.dataDir, project: this.project, quantized: this.quantized },
+        workerData: {
+          dataDir: this.dataDir,
+          project: this.project,
+          quantized: this.quantized,
+          vectorBackend: this.vectorConfig.backend,
+          qdrantUrl: this.vectorConfig.qdrantUrl,
+          qdrantApiKey: this.vectorConfig.qdrantApiKey,
+          qdrantCollectionPrefix: this.vectorConfig.qdrantCollectionPrefix,
+          qdrantTimeoutMs: this.vectorConfig.qdrantTimeoutMs,
+        },
       });
     }
     return this.readWorker;
@@ -1403,7 +1462,9 @@ export class DshMemory {
       expired: Number(stats?.expired) || 0,
       files: Number(stats?.files) || 0,
       byStatus: stats?.byStatus || {},
-      storageEngine: "sqlite-fts5+dshvec",
+      storageEngine: this.vectorConfig.backend === "qdrant" ? "sqlite-fts5+qdrant" : "sqlite-fts5+dshvec",
+      vectorBackend: this.vectorConfig.backend,
+      vectorEndpoint: this._vectorEndpoint(),
       vectorStats: stats?.vectorStats ?? null,
       memoryVectorStats: stats?.memoryVectorStats ?? null,
       dbBytes: Number(stats?.dbBytes) || 0,
@@ -1412,6 +1473,14 @@ export class DshMemory {
       dataDir: this.dataDir,
       ...(timing ? { timing } : {}),
     };
+  }
+
+  _vectorEndpoint() {
+    if (this.vectorConfig.backend !== "qdrant") return "local";
+    const parsed = new URL(this.vectorConfig.qdrantUrl);
+    const host = parsed.hostname.toLowerCase();
+    const isLocal = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    return (isLocal ? "local (" : "remote (") + parsed.origin + ")";
   }
 
   /** 工作区索引和语义记忆使用独立 embedding 后端，避免把文件代码默认发往远端。 */

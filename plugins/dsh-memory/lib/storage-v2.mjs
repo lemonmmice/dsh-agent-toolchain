@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { CompactVectorStore } from "./store.mjs";
+import { createVectorStore } from "./vector-backend.mjs";
 import { buildFtsQuery, tokenizeForIndex } from "./tokenizer.mjs";
 
 const require = createRequire(import.meta.url);
@@ -243,7 +243,16 @@ function memoryRow(row) {
 }
 
 export class MemoryStorageV2 {
-  constructor({ dataDir, project = "default", quantized = false } = {}) {
+  constructor({
+    dataDir,
+    project = "default",
+    quantized = false,
+    vectorBackend,
+    qdrantUrl,
+    qdrantApiKey,
+    qdrantCollectionPrefix,
+    qdrantTimeoutMs,
+  } = {}) {
     if (!dataDir) throw new TypeError("dataDir is required");
     const resolved = path.resolve(String(dataDir));
     if (/^\\\\/.test(String(dataDir)) || /^\\\\/.test(resolved)) {
@@ -273,8 +282,18 @@ export class MemoryStorageV2 {
     }
 
     const vectorsDir = path.join(this.dataDir, "vectors");
-    this.workspaceVectors = new CompactVectorStore(vectorsDir, project, { quantized: this.quantized });
-    this.memoryVectors = new CompactVectorStore(vectorsDir, "_memories", { quantized: this.quantized });
+    const backendOptions = {
+      vectorsDir,
+      quantized: this.quantized,
+      vectorBackend,
+      qdrantUrl,
+      qdrantApiKey,
+      qdrantCollectionPrefix,
+      qdrantTimeoutMs,
+    };
+    // 工作区与记忆各自使用独立命名空间，便于在 Qdrant 中按集合隔离。
+    this.workspaceVectors = createVectorStore({ ...backendOptions, namespace: project });
+    this.memoryVectors = createVectorStore({ ...backendOptions, namespace: "_memories" });
   }
 
   _ensureColumn(table, column, definition) {
@@ -1109,10 +1128,12 @@ export class MemoryStorageV2 {
     };
   }
 
-  /** 安全关闭 DatabaseSync；向量 store 无显式 close，缓冲区随实例回收。 */
+  /** 安全关闭 DatabaseSync 与可插拔向量 store（Qdrant store 需要 terminate HTTP worker）。 */
   close() {
     if (this._closed) return;
     this._closed = true;
+    try { this.workspaceVectors?.close?.(); } catch { /* 已关闭 */ }
+    try { this.memoryVectors?.close?.(); } catch { /* 已关闭 */ }
     try { this.db.close(); } catch { /* 已关闭/被外部关闭 */ }
   }
 }

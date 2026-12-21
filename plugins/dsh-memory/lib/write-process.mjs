@@ -6,11 +6,24 @@
 import { MemoryStorageV2 } from "./storage-v2.mjs";
 import { detectMemoryConflicts, decorateMemory, consolidateMemories, memoryValueText } from "./memory.mjs";
 
-const [dataDir, project = "default", quantized = "0"] = process.argv.slice(2);
+const [dataDir, project = "default", quantized = "0", configJson = null] = process.argv.slice(2);
+let vectorConfig = {};
+if (configJson) {
+  try {
+    vectorConfig = JSON.parse(configJson) || {};
+  } catch {
+    vectorConfig = {};
+  }
+}
 const storage = new MemoryStorageV2({
   dataDir,
   project,
   quantized: quantized === "1",
+  vectorBackend: vectorConfig.vectorBackend,
+  qdrantUrl: vectorConfig.qdrantUrl,
+  qdrantApiKey: vectorConfig.qdrantApiKey,
+  qdrantCollectionPrefix: vectorConfig.qdrantCollectionPrefix,
+  qdrantTimeoutMs: vectorConfig.qdrantTimeoutMs,
 });
 
 function close() {

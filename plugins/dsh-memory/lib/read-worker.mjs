@@ -16,6 +16,11 @@ const storage = new MemoryStorageV2({
   dataDir: workerData.dataDir,
   project: workerData.project,
   quantized: workerData.quantized === true,
+  vectorBackend: workerData.vectorBackend,
+  qdrantUrl: workerData.qdrantUrl,
+  qdrantApiKey: workerData.qdrantApiKey,
+  qdrantCollectionPrefix: workerData.qdrantCollectionPrefix,
+  qdrantTimeoutMs: workerData.qdrantTimeoutMs,
 });
 
 /** 空的 scoreBreakdown 骨架：工作区命中没有认知字段，统一给 null 保证形状稳定。 */
