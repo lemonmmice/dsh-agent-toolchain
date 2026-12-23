@@ -28,6 +28,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: dsh-agent-toolchain-win-x64
+          if-no-files-found: error
+          include-hidden-files: true
           path: |
             .dsh-agent-toolchain/dist/dsh-agent-toolchain-win-x64.zip
             .dsh-agent-toolchain/dist/dsh-agent-toolchain-win-x64.zip.sha256
@@ -37,6 +39,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY
-          if ($LASTEXITCODE -ne 0) { gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --generate-notes }
+          gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --title "dsh-agent-toolchain $env:GITHUB_REF_NAME · Windows x64 standalone suite" --generate-notes
+          }
           gh release upload $env:GITHUB_REF_NAME .dsh-agent-toolchain/dist/dsh-agent-toolchain-win-x64.zip .dsh-agent-toolchain/dist/dsh-agent-toolchain-win-x64.zip.sha256 --repo $env:GITHUB_REPOSITORY --clobber

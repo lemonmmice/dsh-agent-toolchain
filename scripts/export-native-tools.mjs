@@ -14,7 +14,7 @@ try {
   const content = JSON.stringify(tools, null, 2) + '\n'
   const target = join(root, 'native/toolchain/tools.json')
   if (process.argv.includes('--check')) {
-    if (readFileSync(target, 'utf8') !== content) throw new Error('Native tool manifest is stale; run node scripts/export-native-tools.mjs')
+    if (readFileSync(target, 'utf8').replace(/\r\n/g, '\n') !== content) throw new Error('Native tool manifest is stale; run node scripts/export-native-tools.mjs')
   } else writeFileSync(target, content)
   console.log('Native tool manifest: ' + tools.length + ' tools')
 } finally { await client.close() }
