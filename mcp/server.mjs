@@ -1253,6 +1253,8 @@ function memoryHitView(hit) {
   const text = String(meta.text ?? '')
   return {
     sourceType: 'workspace',
+    id: hit?.id ?? null,
+    chunkId: hit?.id ?? null,
     root: meta.root ?? null,
     file: meta.file,
     chunk: meta.chunkIndex,
@@ -1352,12 +1354,17 @@ server.tool(
   mcpDescription('memory_recall'),
   mcpShape('memory_recall'),
   async (args) => {
+    if (!args.key && !args.id) {
+      return jtext({ found: false, error: 'Either key or id is required for memory_recall' })
+    }
     const v = await mem().recallAsync(args.key, args.scope, {
+      id: args.id,
       includeHistory: args.includeHistory === true,
       touch: args.touch !== false,
+      toFile: args.toFile === true,
     })
-    // Flat shape: value is the stored string, not a nested row object.
-    return jtext(v == null ? { found: false } : { found: true, ...v })
+    // Flat shape: value is the stored string (or text for workspace chunk), not a nested row object.
+    return jtext(v == null ? { found: false, ...(args.key ? { key: args.key } : {}), ...(args.id ? { id: args.id } : {}) } : { found: true, ...v })
   }
 )
 

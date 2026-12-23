@@ -9,6 +9,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require("node:sqlite");
 import { envOr } from "../../../lib/env-fallback.mjs";
 
 const DEFAULT_MINIMAX_BASE = "https://api.minimax.chat/v1";
@@ -179,37 +183,160 @@ export class EmbedProvider {
   }
 
   /** 缓存键必须同时包含 inputType：db/query 向量语义不同，绝不能串用。 */
-  _cachePath(text, inputType) {
+  _cacheKey(text, inputType) {
     if (!this.cacheDir) return null;
-    const key = createHash("sha256")
+    return createHash("sha256")
       .update(JSON.stringify([this.baseURL, this.model, inputType, String(text)]))
       .digest("hex");
+  }
+
+  /** 旧版 JSON 小文件缓存路径（只读兼容迁移，不再新写小文件）。 */
+  _legacyCachePath(key) {
+    if (!this.cacheDir || !key) return null;
     return path.join(this.cacheDir, "emb-" + key + ".json");
   }
 
-  _readCache(text, inputType) {
-    const file = this._cachePath(text, inputType);
-    if (!file || !fs.existsSync(file)) return null;
+  _cacheDbPath() {
+    if (!this.cacheDir) return null;
+    return path.join(this.cacheDir, "embed-cache-v1.sqlite");
+  }
+
+  /**
+   * 短生命周期 SQLite BLOB 缓存操作：用完即关，避免 Windows 下长持句柄导致
+   * 测试清理或目录迁移出现 EBUSY；同时消除成千上万个 emb-*.json 小文件的 NTFS 元数据风暴。
+   */
+  _withCacheDb(action) {
+    const dbPath = this._cacheDbPath();
+    if (!dbPath) return null;
+    let db = null;
     try {
-      const parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
-      return isVector(parsed?.vector) ? parsed.vector : null;
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+      db = new DatabaseSync(dbPath);
+      db.exec(
+        "PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=1500; " +
+        "CREATE TABLE IF NOT EXISTS embedding_cache(" +
+        "  cache_key TEXT PRIMARY KEY," +
+        "  dim INTEGER NOT NULL," +
+        "  vector BLOB NOT NULL," +
+        "  model TEXT," +
+        "  updated_at INTEGER NOT NULL" +
+        ");"
+      );
+      return action(db);
     } catch {
-      return null; // 损坏缓存按 miss 处理，下次写入会用原子 rename 覆盖。
+      return null;
+    } finally {
+      try { db?.close(); } catch { /* ignore */ }
     }
   }
 
-  /** 临时文件 + rename，避免进程被杀时留下半截 JSON 缓存。 */
-  _writeCache(text, inputType, vector) {
-    const file = this._cachePath(text, inputType);
-    if (!file) return;
-    const temp = file + "." + process.pid + "." + randomUUID() + ".tmp";
-    try {
-      fs.mkdirSync(this.cacheDir, { recursive: true });
-      fs.writeFileSync(temp, JSON.stringify({ vector }));
-      fs.renameSync(temp, file);
-    } catch {
-      try { fs.unlinkSync(temp); } catch { /* best effort */ }
+  _encodeVectorBlob(vector) {
+    const f32 = Float32Array.from(vector);
+    return Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
+  }
+
+  _decodeVectorBlob(blob, dim) {
+    if (!blob || !Number.isInteger(dim) || dim <= 0) return null;
+    const bytes = Buffer.isBuffer(blob) ? blob : Buffer.from(blob);
+    if (bytes.byteLength !== dim * 4) return null;
+    const aligned = new Uint8Array(bytes.byteLength);
+    aligned.set(bytes);
+    const f32 = new Float32Array(aligned.buffer);
+    const out = Array.from(f32);
+    return isVector(out) ? out : null;
+  }
+
+  _readCacheBatch(texts, inputType) {
+    const found = new Map();
+    if (!this.cacheDir || !texts.length) return found;
+    const keyToText = new Map();
+    for (const text of texts) {
+      const key = this._cacheKey(text, inputType);
+      if (key) keyToText.set(key, text);
     }
+    const keys = [...keyToText.keys()];
+    if (!keys.length) return found;
+
+    const migrated = [];
+    this._withCacheDb((db) => {
+      for (let at = 0; at < keys.length; at += 400) {
+        const slice = keys.slice(at, at + 400);
+        const rows = db.prepare(
+          "SELECT cache_key, dim, vector FROM embedding_cache WHERE cache_key IN (" + slice.map(() => "?").join(",") + ")"
+        ).all(...slice);
+        for (const row of rows) {
+          const decoded = this._decodeVectorBlob(row.vector, Number(row.dim));
+          const text = keyToText.get(row.cache_key);
+          if (decoded && text !== undefined) found.set(text, decoded);
+        }
+      }
+    });
+
+    // 兼容旧版 emb-<sha256>.json：若命中则懒迁移进 SQLite 并删除旧小文件
+    for (const [key, text] of keyToText.entries()) {
+      if (found.has(text)) continue;
+      const legacyFile = this._legacyCachePath(key);
+      if (!legacyFile || !fs.existsSync(legacyFile)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(legacyFile, "utf-8"));
+        if (isVector(parsed?.vector)) {
+          found.set(text, parsed.vector);
+          migrated.push({ key, vector: parsed.vector, legacyFile });
+        }
+      } catch {
+        /* 损坏旧缓存按 miss 处理 */
+      }
+    }
+    if (migrated.length) {
+      this._writeCacheEntries(migrated.map((item) => ({ key: item.key, vector: item.vector })));
+      for (const item of migrated) {
+        try { fs.unlinkSync(item.legacyFile); } catch { /* best effort */ }
+      }
+    }
+    return found;
+  }
+
+  _writeCacheEntries(entries) {
+    if (!this.cacheDir || !entries.length) return;
+    const now = Date.now();
+    this._withCacheDb((db) => {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const stmt = db.prepare(
+          "INSERT INTO embedding_cache(cache_key, dim, vector, model, updated_at) VALUES(?,?,?,?,?) " +
+          "ON CONFLICT(cache_key) DO UPDATE SET dim=excluded.dim, vector=excluded.vector, model=excluded.model, updated_at=excluded.updated_at"
+        );
+        for (const entry of entries) {
+          if (!entry?.key || !isVector(entry.vector)) continue;
+          stmt.run(entry.key, entry.vector.length, this._encodeVectorBlob(entry.vector), this.model ?? null, now);
+        }
+        // 有界淘汰：超过 50,000 条时清理最旧的 5,000 条，防止无限膨胀
+        const count = Number(db.prepare("SELECT COUNT(*) AS count FROM embedding_cache").get()?.count || 0);
+        if (count > 50000) {
+          db.prepare(
+            "DELETE FROM embedding_cache WHERE cache_key IN (SELECT cache_key FROM embedding_cache ORDER BY updated_at ASC LIMIT 5000)"
+          ).run();
+        }
+        db.exec("COMMIT");
+      } catch (err) {
+        try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+        throw err;
+      }
+    });
+  }
+
+  _readCache(text, inputType) {
+    return this._readCacheBatch([String(text ?? "")], inputType).get(String(text ?? "")) ?? null;
+  }
+
+  _writeCache(text, inputType, vector) {
+    const key = this._cacheKey(text, inputType);
+    if (!key || !isVector(vector)) return;
+    this._writeCacheEntries([{ key, vector }]);
+  }
+
+  close() {
+    this._inflight.clear();
   }
 
   /**
@@ -301,21 +428,19 @@ export class EmbedProvider {
   /** 带磁盘缓存的远端单/多文本解析；embedBatch 与 embed 共用。 */
   async _embedRemote(texts, { inputType, deadline }) {
     const unique = [...new Set(texts.map((text) => String(text ?? "")))];
-    const found = new Map();
-    const missing = [];
-    for (const text of unique) {
-      const cached = this._readCache(text, inputType);
-      if (cached) found.set(text, cached);
-      else missing.push(text);
-    }
+    const found = this._readCacheBatch(unique, inputType);
+    const missing = unique.filter((text) => !found.has(text));
     for (let at = 0; at < missing.length; at += MAX_BATCH_SIZE) {
       this._assertDeadline(deadline);
       const batch = missing.slice(at, at + MAX_BATCH_SIZE);
       const vectors = await this._requestRemote(batch, { inputType, deadline });
+      const toWrite = [];
       for (let i = 0; i < batch.length; i++) {
         found.set(batch[i], vectors[i]);
-        this._writeCache(batch[i], inputType, vectors[i]);
+        const key = this._cacheKey(batch[i], inputType);
+        if (key) toWrite.push({ key, vector: vectors[i] });
       }
+      this._writeCacheEntries(toWrite);
     }
     return texts.map((text) => found.get(String(text ?? "")));
   }
@@ -357,21 +482,19 @@ export class EmbedProvider {
 
     const size = clampBatchSize(batchSize);
     const unique = [...new Set(list)];
-    const found = new Map();
-    const missing = [];
-    for (const text of unique) {
-      const cached = this._readCache(text, inputType);
-      if (cached) found.set(text, cached);
-      else missing.push(text);
-    }
+    const found = this._readCacheBatch(unique, inputType);
+    const missing = unique.filter((text) => !found.has(text));
     for (let at = 0; at < missing.length; at += size) {
       this._assertDeadline(deadline);
       const batch = missing.slice(at, at + size);
       const vectors = await this._requestRemote(batch, { inputType, deadline });
+      const toWrite = [];
       for (let i = 0; i < batch.length; i++) {
         found.set(batch[i], vectors[i]);
-        this._writeCache(batch[i], inputType, vectors[i]);
+        const key = this._cacheKey(batch[i], inputType);
+        if (key) toWrite.push({ key, vector: vectors[i] });
       }
+      this._writeCacheEntries(toWrite);
     }
     return list.map((text) => found.get(text));
   }

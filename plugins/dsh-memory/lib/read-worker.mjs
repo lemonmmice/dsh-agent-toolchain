@@ -255,6 +255,28 @@ function search(message) {
 function recall(message) {
   const includeHistory = message.includeHistory === true;
   const touch = message.touch !== false;
+  const id = typeof message.targetId === "string" && message.targetId.trim() ? message.targetId.trim() : null;
+  if (id) {
+    if (id.startsWith("file:")) {
+      const chunk = storage.getChunkById(id);
+      return chunk ? { sourceType: "workspace", ...chunk } : null;
+    }
+    let byId = null;
+    try {
+      byId = storage.getMemoryById(id, { touch, includeHistory });
+    } catch (error) {
+      if (touch && isBusyError(error)) {
+        byId = storage.getMemoryById(id, { touch: false, includeHistory });
+      } else {
+        throw error;
+      }
+    }
+    if (byId) return { sourceType: "memory", ...decorateMemory(byId) };
+    const chunk = storage.getChunkById(id);
+    if (chunk) return { sourceType: "workspace", ...chunk };
+    return null;
+  }
+  if (!message.key) return null;
   let memory;
   try {
     memory = storage.getActiveMemory(message.key, message.scope, { touch, includeHistory });
@@ -291,10 +313,11 @@ parentPort.on("message", async (message) => {
     } else {
       throw new Error("Unknown memory read operation");
     }
-    parentPort.postMessage({ id: message.id, value });
+    parentPort.postMessage({ id: message.id, _workerRequestId: message._workerRequestId ?? message.id, value });
   } catch (error) {
     parentPort.postMessage({
       id: message.id,
+      _workerRequestId: message._workerRequestId ?? message.id,
       error: { message: error.message, code: error.code, incomplete: true },
     });
   }

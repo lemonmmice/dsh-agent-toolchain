@@ -22,7 +22,10 @@ const defineTool = definition => {
     },
   })
 }
+import { basename, resolve } from 'node:path'
 import { DshMemory } from './lib/memory.mjs'
+import { envOr } from '../../lib/env-fallback.mjs'
+import { cognitiveActivation } from './lib/ranker.mjs'
 import { buildProducer } from '../../lib/failure-provenance.mjs'
 // W1：描述/参数结构收进单一真源 lib/tool-registry.mjs（名字仍字面量留在各 defineTool 的 name）。
 import { dshParameters, dshDescription } from '../../lib/tool-registry.mjs'
@@ -33,16 +36,30 @@ export const inject = ['tools', 'systemPrompt']
 
 const SECTION_ORDER = 152
 
-const GUIDANCE =
-  '本机已安装 dsh-memory 插件（DSH 的长期记忆增强）：' +
+const API = '/api/dsh-memory'
+
+/** 检测当前宿主是否同时挂载了 billion-context 原生上下文折叠插件。 */
+export function detectBiliCoexistence(ctx = null) {
+  if (process.env.BILLION_CONTEXT_NATIVE === 'dsh') return true
+  if (globalThis.__BILI_DSH_COMPACTION_VERDICT__ === 'active') return true
+  if (globalThis.__BILI__ !== undefined) return true
+  try {
+    if (typeof ctx?.tools?.get === 'function' && ctx.tools.get('compress')) return true
+  } catch { /* ignore */ }
+  return false
+}
+
+const BASE_GUIDANCE =
+  '本机已安装 dsh-memory 插件（DSH 的跨会话长期记忆 + 混合代码索引，支持 /memory 斜杠命令与侧边栏「长期记忆」面板）：' +
   'memory_index(path) 把指定目录的文档/代码索引进 SQLite FTS5 + 向量库（两级增量：mtime 未变零读盘、内容未变只 touch；' +
   '批内清扫已删除文件；敏感文件 fail-closed 跳过）；' +
   'memory_search(query) 是混合检索：向量 + BM25 经 RRF 融合，记忆再乘认知激活，最后 MMR 多样性重排，' +
-  '每条命中带 sourceType（workspace/memory）、行号、符号/标题与可解释 scoreBreakdown；' +
+  '每条命中带 id/chunkId、sourceType（workspace/memory）、行号、符号/标题与可解释 scoreBreakdown（长片段默认截断在 400 字以保护上下文窗口）；' +
+  '当命中项 truncated=true 需要看完整函数或完整证据时，用 memory_recall(id=命中的id) 无损展开全文，超长内容可加 toFile=true 旁路落盘读取以保住 Prefix Cache；' +
   'memory_save / memory_recall / memory_forget / memory_list 管理五类认知记忆（fact、convention、decision、debug、procedural）：' +
-  '同 key 更新形成取代链，不同 key 的高相似内容会作为 potentialConflicts 警示；' +
+  '同 key 更新形成取代链（工作记忆会自动标注近期被取代的旧结论），不同 key 的高相似内容会作为 potentialConflicts 警示；' +
   'memory_context 按 Token 预算把置顶/约定/流程、query 相关、认知激活三层装配成可直接注入 prompt 的 Markdown；' +
-  'memory_consolidate 预览或执行过期归档、近似去重与陈旧调试记忆清理；memory_status 查看存储引擎、向量规模与 embedding 去向。' +
+  'memory_consolidate 预览或执行过期归档、近似去重与陈旧调试记忆清理；memory_status 查看存储引擎、向量规模与 embedding 去向（用户也可直接输入 /memory 查看或执行运维操作）。' +
   '新会话首次处理项目任务时用 memory_context(scope=项目名) 读取事实和经验，记忆只供参考。' +
   '当前 agent 的记忆纪律：确认的事实/根因/修复/验证结果一经确认，就用 memory_save(kind=fact,memoryClass=fact,evidence=...) 立即写 SQLite；' +
   '会话收尾时由当前 agent 回顾本轮已确认内容，只将可复用规律保存为 memoryClass=semantic，不确定推测不存；随后调用 memory_vectorize_pending。' +
@@ -51,10 +68,26 @@ const GUIDANCE =
   '卫生保证：memory_save 与 index 都对 token/密钥等敏感字符串做 fail-closed 拦截；软删除/归档保留历史与审计。' +
   '用户提到「记住这个约定 / 查一下项目里怎么做的 / 帮我记住 / 整理一下记忆」等需要跨会话记忆的场景时，优先使用这些工具。'
 
+const BILI_SYNERGY_GUIDANCE =
+  '【billion-context 协同纪律】当前宿主已启用上下文折叠（compress / decompress）：会话内短期噪音由 compress 折叠，跨会话长期经验由 dsh-memory 持久化。' +
+  '每当你准备调用 compress 折叠一段包含「已验证 Bug 根因、架构决策、构建/UI 踩坑或新增项目约定」的历史区间时，必须在同一轮或折叠前先用 memory_save（附带精确文件路径与 evidence）将可跨会话复用的结论落盘到 dsh-memory，防止折叠摘要抹平精确证据。'
+
+function buildGuidance(ctx) {
+  return detectBiliCoexistence(ctx) ? (BASE_GUIDANCE + BILI_SYNERGY_GUIDANCE) : BASE_GUIDANCE
+}
+
 let memory = null
 function mem() {
   if (!memory) memory = new DshMemory({})
   return memory
+}
+
+/** 释放插件单例持有的 SQLite / Worker / 子进程句柄（供 Cordis 热重载卸载与测试清理使用）。 */
+export function closeMemory() {
+  if (!memory) return
+  const current = memory
+  memory = null
+  try { current.close() } catch { /* ignore */ }
 }
 
 /** 检索命中 → 两面共用的紧凑视图（不含向量，长文本截到 400 字）。 */
@@ -89,6 +122,8 @@ function searchHitView(hit) {
   const text = String(meta.text ?? '')
   return {
     sourceType: 'workspace',
+    id: hit?.id ?? null,
+    chunkId: hit?.id ?? null,
     root: meta.root ?? null,
     file: meta.file,
     chunk: meta.chunkIndex,
@@ -229,17 +264,18 @@ const tools = () => [
           const score = h.score != null ? '  score=' + h.score : ''
           const detail = breakdownSummary(h.scoreBreakdown)
           if (h.sourceType === 'memory') {
-            return '\n[' + (i + 1) + '] memory (' + (h.kind || 'fact') + ') ' + (h.scope || 'global') + '/' + (h.key || '?') + (h.pinned ? ' [pinned]' : '') + score +
+            return '\n[' + (i + 1) + '] memory (' + (h.kind || 'fact') + ') ' + (h.scope || 'global') + '/' + (h.key || '?') + (h.id ? ' [id=' + h.id + ']' : '') + (h.pinned ? ' [pinned]' : '') + score +
               (detail ? '\n    ' + detail : '') +
               '\n    ' + String(h.value || '').replace(/\s*\n\s*/g, ' ').slice(0, 300) +
-              (h.truncated || String(h.value || '').length > 300 ? '…（已截断）' : '')
+              (h.truncated || String(h.value || '').length > 300 ? '…（已截断，可用 memory_recall(id="' + (h.id || '') + '") 展开全文）' : '')
           }
           return '\n[' + (i + 1) + '] workspace ' + (h.file || '(未知文件)') + lineRange(h) +
             (h.symbolName ? ' · ' + h.symbolName + (h.symbolKind ? ' (' + h.symbolKind + ')' : '') : '') +
+            (h.id ? ' [id=' + h.id + ']' : '') +
             (h.headingPath ? '\n    § ' + String(h.headingPath).slice(0, 120) : '') + score +
             (detail ? '\n    ' + detail : '') +
             '\n    ' + String(h.text || '').replace(/\s*\n\s*/g, ' ').slice(0, 300) +
-            (h.truncated || String(h.text || '').length > 300 ? '…（片段已截断）' : '') +
+            (h.truncated || String(h.text || '').length > 300 ? '…（片段已截断，可用 memory_recall(id="' + (h.id || '') + '") 或 toFile=true 无损展开）' : '') +
             (h.root ? '\n    root=' + h.root : '')
         })
         const fallback = value.fallbackReason ? '\n\n⚠ 已降级：' + value.fallbackReason : ''
@@ -325,6 +361,7 @@ const tools = () => [
           supersedes: args.supersedes,
           source: buildProducer({ runtime: 'dsh' }),
         })
+        recordSessionMemorySave()
         return { saved: true, ...row }
       } catch (e) {
         return { saved: false, key: args.key, error: e.message, ...(e.code ? { errorCode: e.code, retryable: e.retryable === true, retryAfterMs: e.retryAfterMs, writesApplied: e.writesApplied, unknown: e.unknown === true, incomplete: e.incomplete === true } : {}) }
@@ -340,7 +377,10 @@ const tools = () => [
       schema: {
         type: 'object', additionalProperties: true,
         properties: {
-          found: { type: 'boolean' }, key: { type: 'string' }, value: { type: 'string' },
+          found: { type: 'boolean' }, id: { type: 'string' }, sourceType: { type: 'string' },
+          key: { type: 'string' }, value: { type: 'string' }, text: { type: 'string' },
+          relPath: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' },
+          filePath: { type: 'string' }, writtenBytes: { type: 'integer' }, totalChars: { type: 'integer' },
           kind: { type: 'string' }, reason: { type: 'string' }, scope: { type: 'string' },
           source: { type: 'object', additionalProperties: true },
           expiresAt: { type: 'string' }, expiresAtMs: { type: 'number' },
@@ -349,8 +389,29 @@ const tools = () => [
         },
       },
       render: (_args, value) => {
-        if (!value.found) return [{ type: 'text', text: '没有找到记忆：' + value.key }]
+        if (!value.found) return [{ type: 'text', text: '没有找到记录：' + (value.id || value.key || '(未提供 key 或 id)') }]
+        if (value.filePath) {
+          const label = value.sourceType === 'workspace'
+            ? ('工作区分块 ' + (value.relPath || value.id))
+            : ('记忆 ' + (value.scope || 'global') + '/' + (value.key || value.id))
+          return [{
+            type: 'text',
+            text: `已无损旁路展开 ${label} 到本地文件：${value.filePath}（共 ${value.totalChars ?? '?'} 字符 / ${value.writtenBytes ?? '?'} 字节，未内联灌入对话以保护 Prefix Cache）。`,
+          }]
+        }
+        if (value.sourceType === 'workspace') {
+          const range = Number.isFinite(Number(value.startLine))
+            ? (' L' + value.startLine + (Number.isFinite(Number(value.endLine)) ? '-L' + value.endLine : ''))
+            : ''
+          return [{
+            type: 'text',
+            text: `[workspace] ${value.relPath || value.absPath || value.id}${range}` +
+              (value.symbolName ? ` · ${value.symbolName}` : '') +
+              '\n' + String(value.text ?? ''),
+          }]
+        }
         const meta = {
+          id: value.id,
           kind: value.kind,
           reason: value.reason,
           scope: value.scope,
@@ -359,7 +420,7 @@ const tools = () => [
           expired: value.expired,
           accessCount: value.accessCount,
         }
-        const lines = [value.key + ' = ' + value.value, JSON.stringify(meta)]
+        const lines = [(value.key || value.id) + ' = ' + value.value, JSON.stringify(meta)]
         if (Array.isArray(value.history) && value.history.length) {
           lines.push('历史版本（旧 → 更旧）：')
           for (const row of value.history) {
@@ -371,11 +432,24 @@ const tools = () => [
       },
     },
     async execute(args) {
+      if (!args.key && !args.id) {
+        return { found: false, error: 'memory_recall 需要提供 key 或 id' }
+      }
       const r = await mem().recallAsync(args.key, args.scope || 'global', {
+        id: args.id,
         includeHistory: args.includeHistory === true,
         touch: args.touch !== false,
+        toFile: args.toFile === true,
       })
-      return r ? { found: true, ...r } : { found: false, key: args.key }
+      if (!r) return { found: false, ...(args.key ? { key: args.key } : {}), ...(args.id ? { id: args.id } : {}) }
+      if (args.toFile === true && r.filePath) {
+        // toFile 旁路模式下只返回路径与摘要预览，避免把数千字正文再重复塞回工具 JSON
+        const copy = { ...r }
+        if (typeof copy.value === 'string' && copy.value.length > 300) copy.value = copy.value.slice(0, 300) + '…（全文已写入 filePath）'
+        if (typeof copy.text === 'string' && copy.text.length > 300) copy.text = copy.text.slice(0, 300) + '…（全文已写入 filePath）'
+        return { found: true, ...copy }
+      }
+      return { found: true, ...r }
     },
   }),
   defineTool({
@@ -689,19 +763,452 @@ const tools = () => [
   }),
 ]
 
+/** 运维面工具集合：当设置 DSH_MEMORY_TOOL_MODE=compact 时仅通过 /memory 斜杠命令与面板暴露，为模型省下每轮 Schema Token。 */
+const OPS_TOOL_NAMES = new Set([
+  'memory_index',
+  'memory_status',
+  'memory_vectorize_pending',
+  'memory_consolidate',
+])
+
+function activeTools() {
+  const mode = String(envOr('DSH_MEMORY_TOOL_MODE') || 'full').trim().toLowerCase()
+  const all = tools()
+  if (mode === 'compact' || mode === 'core') {
+    return all.filter((tool) => !OPS_TOOL_NAMES.has(tool.name))
+  }
+  return all
+}
+
+// ---------------------------------------------------------------------------
+// Cordis 会话生命周期追踪（借鉴 billion-context dsh-native.ts：Subagent 识别 + Prefix-Cache 安全注入）
+// ---------------------------------------------------------------------------
+const sessionLedger = new Map() // sid -> { bootstrapped: boolean, turns: number, saves: number, scope: string }
+let lastActiveSid = null
+
+function inferDefaultScope() {
+  const explicit = envOr('DSH_MEMORY_DEFAULT_SCOPE')
+  if (explicit) return explicit
+  const root = envOr('DSH_BUILD_REPO_ROOT') || envOr('DSH_BUILD_CLIENT_ROOT') || process.cwd()
+  return root ? basename(resolve(root)) : 'global'
+}
+
+function recordSessionMemorySave() {
+  if (!lastActiveSid) return
+  const state = sessionLedger.get(lastActiveSid)
+  if (state) state.saves++
+}
+
+/**
+ * 判定当前会话是否为 DSH 临时 Subagent（携带 parentSession 但 isSeeded !== true）：
+ * Subagent 运行独立窄任务，不回放父历史，跳过全局记忆自动注入以避免污染子代理上下文。
+ */
+export function isUnseededSubagentSession(ctx, sid) {
+  try {
+    const agent = (sid && typeof ctx?.agents?.get === 'function' ? ctx.agents.get(sid) : null)
+      || (typeof ctx?.agents?.currentInitiator === 'function' ? ctx.agents.currentInitiator() : null)
+    const header = agent?.session?.header
+    if (!header) return false
+    const parent = header.parentSession
+    if (typeof parent === 'string' && parent.length > 0 && parent !== sid && header.isSeeded !== true) {
+      return true
+    }
+  } catch { /* fail-open: 宿主未暴露 agents 服务时按普通会话处理 */ }
+  return false
+}
+
+function extractFirstUserQuery(messages) {
+  if (!Array.isArray(messages)) return ''
+  for (const msg of messages) {
+    if (!msg || msg.role !== 'user') continue
+    if (typeof msg.content === 'string') return msg.content.slice(0, 500)
+    if (Array.isArray(msg.content)) {
+      const part = msg.content.find((p) => p && (p.type === 'text' || typeof p.text === 'string'))
+      if (part?.text) return String(part.text).slice(0, 500)
+    }
+  }
+  return ''
+}
+
+/**
+ * Turn-1 首轮工作记忆静默预热（零 Prefix-Cache 破坏）：
+ * 只在会话首轮（用户消息数 <= 1）且非 Subagent、非辅助 purpose 时，将装配好的工作记忆附加到首条 user 消息头部或一次性缓存在会话账本中。
+ * 绝不按轮动态修改 systemPrompt（否则每轮都会击穿 index 0 的 Prefix Cache）。
+ */
+function attachTurn1WorkingMemory(ctx, options) {
+  const sid = typeof options?.sessionId === 'string' && options.sessionId.length > 0 ? options.sessionId : null
+  if (!sid) return
+  // 跳过标题生成、自动审查等宿主辅助请求（DSH 会在辅助请求上打 options.purpose）
+  if (typeof options?.purpose === 'string' && options.purpose.length > 0) return
+  if (String(envOr('DSH_MEMORY_AUTO_CONTEXT') || '1') === '0') return
+  if (isUnseededSubagentSession(ctx, sid)) return
+
+  lastActiveSid = sid
+  let entry = sessionLedger.get(sid)
+  if (!entry) {
+    if (sessionLedger.size > 256) {
+      const oldest = sessionLedger.keys().next().value
+      if (oldest) sessionLedger.delete(oldest)
+    }
+    entry = { bootstrapped: false, turns: 0, saves: 0, scope: inferDefaultScope(), cachedBlock: null }
+    sessionLedger.set(sid, entry)
+  }
+  entry.turns++
+
+  const messages = Array.isArray(options?.messages) ? options.messages : null
+  if (!messages || messages.length === 0) return
+
+  if (!entry.bootstrapped) {
+    entry.bootstrapped = true
+    const userMsgs = messages.filter((m) => m && m.role === 'user')
+    if (userMsgs.length === 1) {
+      try {
+        const query = extractFirstUserQuery(messages)
+        const assembled = mem().assembleContext({
+          scope: entry.scope,
+          query,
+          tokenBudget: 800,
+          includeGlobal: true,
+        })
+        if (assembled?.items?.length > 0 && assembled.text) {
+          entry.cachedBlock = `<dsh-memory-bootstrap scope="${assembled.scope}">\n${assembled.text}\n</dsh-memory-bootstrap>\n\n`
+        }
+      } catch { /* 同步读取忙或空库时静默跳过，绝不阻断模型请求 */ }
+    }
+  }
+
+  // 若首轮生成了预热块，稳定锚定在第一条 user 消息头部（保证后续轮次重放该消息时前缀字节 100% 恒定，不破坏 Prefix Cache）
+  if (entry.cachedBlock) {
+    const firstUser = messages.find((m) => m && m.role === 'user')
+    if (firstUser) {
+      if (typeof firstUser.content === 'string' && !firstUser.content.includes('<dsh-memory-bootstrap')) {
+        firstUser.content = entry.cachedBlock + firstUser.content
+      } else if (Array.isArray(firstUser.content)) {
+        const textPart = firstUser.content.find((p) => p && p.type === 'text' && typeof p.text === 'string')
+        if (textPart && !textPart.text.includes('<dsh-memory-bootstrap')) {
+          textPart.text = entry.cachedBlock + textPart.text
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DSH 原生斜杠命令：/memory [status|context|consolidate|vectorize|index <path>|list [scope]|search <query>]
+// ---------------------------------------------------------------------------
+export async function handleMemorySlashCommand(invocation, ctx = null) {
+  const raw = String(invocation?.rawInput ?? '').trim()
+  const cleaned = raw.replace(/^\/memory\b/i, '').trim()
+  const [sub = 'status', ...rest] = cleaned ? cleaned.split(/\s+/) : ['status']
+  const argText = rest.join(' ').trim()
+  const action = sub.toLowerCase()
+
+  try {
+    if (action === 'help' || action === '?') {
+      return {
+        kind: 'success',
+        text: [
+          'dsh-memory 斜杠命令用法：',
+          '  /memory [status]            — 查看存储引擎、分块/记忆规模、向量队列与 billion-context 协同状态',
+          '  /memory context [scope]     — 预览指定项目 scope（默认自动推断）的工作记忆装配结果',
+          '  /memory list [scope]        — 列出最近活跃的认知记忆',
+          '  /memory search <query>      — 执行混合检索（记忆 + 工作区索引）',
+          '  /memory index <absPath>     — 增量索引指定工作区目录',
+          '  /memory consolidate [apply] — 预览（默认）或执行（加 apply）过期/重复/陈旧记忆整合',
+          '  /memory vectorize           — 立即处理待向量化的 semantic 记忆队列',
+        ].join('\n'),
+      }
+    }
+
+    if (action === 'status') {
+      const s = await mem().statusAsync()
+      const bili = detectBiliCoexistence(ctx)
+      const toolMode = String(envOr('DSH_MEMORY_TOOL_MODE') || 'full').trim().toLowerCase()
+      return {
+        kind: 'success',
+        text: [
+          `dsh-memory 状态（project=${s.project}，engine=${s.storageEngine}，db=${Math.round((s.dbBytes || 0) / 1024)}KB）`,
+          `· 工作区索引：${s.files} 个文件 / ${s.chunks} 个分块（向量：${s.vectorStats?.count ?? 0} 条，endpoint=${s.workspaceEmbedEndpoint}）`,
+          `· 认知记忆：${s.kvEntries} 条活跃 ${JSON.stringify(s.byKind)} | 层级 ${JSON.stringify(s.byMemoryClass)}（endpoint=${s.memoryEmbedEndpoint}）`,
+          `· 语义向量队列：${s.semanticVectorNote}`,
+          `· 宿主协同：billion-context=${bili ? '已检测并激活折叠前沉淀纪律' : '未激活'} | 工具暴露模式=${toolMode}（${activeTools().length}/10 个工具）`,
+        ].join('\n'),
+      }
+    }
+
+    if (action === 'context') {
+      const scope = argText || inferDefaultScope()
+      const res = await mem().assembleContextAsync({ scope, tokenBudget: 1200, includeGlobal: true })
+      return {
+        kind: 'success',
+        text: res.text
+          ? `工作记忆预览（scope=${res.scope}，${res.items.length} 条，${res.usedTokens}/${res.tokenBudget} tokens）：\n\n${res.text}`
+          : `scope=${scope}（含 global）下暂无活跃记忆。`,
+      }
+    }
+
+    if (action === 'list') {
+      const scope = argText || undefined
+      const rows = await mem().listMemoriesAsync({ scope, status: 'active', limit: 20 })
+      if (!rows.length) return { kind: 'success', text: `没有活跃记忆${scope ? '（scope=' + scope + '）' : ''}。` }
+      const lines = rows.map((r, i) => `[${i + 1}] ${r.scope}/${r.key} [${r.memoryClass}] (${r.kind})${r.pinned ? ' [pinned]' : ''}: ${String(r.value || '').replace(/\s+/g, ' ').slice(0, 120)}`)
+      return { kind: 'success', text: `共列出 ${rows.length} 条活跃记忆：\n` + lines.join('\n') }
+    }
+
+    if (action === 'search') {
+      if (!argText) return { kind: 'error', text: '用法：/memory search <关键词或问题>' }
+      const res = await mem().searchDetailed(argText, 5, {})
+      if (!res.hits.length) return { kind: 'success', text: `未命中与 "${argText}" 相关的记忆或代码分块（mode=${res.effectiveMode}）。` }
+      const lines = res.hits.map((h, i) => h.sourceType === 'memory'
+        ? `[${i + 1}] [memory] ${h.memory?.scope}/${h.memory?.key} (id=${h.id}, score=${h.score}): ${String(h.memory?.value || '').replace(/\s+/g, ' ').slice(0, 140)}`
+        : `[${i + 1}] [workspace] ${h.meta?.file}${lineRange(h.meta || {})} (id=${h.id}, score=${h.score}): ${String(h.meta?.text || '').replace(/\s+/g, ' ').slice(0, 140)}`)
+      return { kind: 'success', text: `混合检索命中 ${res.hits.length} 条（mode=${res.effectiveMode}）：\n` + lines.join('\n') }
+    }
+
+    if (action === 'index') {
+      if (!argText) return { kind: 'error', text: '用法：/memory index <目录绝对路径>' }
+      const r = await mem().indexWorkspaceAsync(argText, { budgetMs: 60000 })
+      return {
+        kind: 'success',
+        text: `索引 ${r.stoppedBy === 'done' ? '完成' : '达到预算暂停'}：处理 ${r.processedFiles}/${r.files} 文件，新增 ${r.indexed} 文件（${r.chunks} 分块），跳过 ${r.skipped}，清理 ${r.deleted}，剩余 ${r.remainingFiles}。`,
+      }
+    }
+
+    if (action === 'consolidate') {
+      const applyNow = /^(apply|run|false|--apply)$/i.test(argText)
+      const r = await mem().consolidateAsync({ dryRun: !applyNow })
+      const summary = `扫描 ${r.scanned} 条：过期待归档 ${r.expiredToArchive.length}，近似重复 ${r.duplicatesToMerge.length}，陈旧 debug ${r.staleToArchive.length}`
+      return {
+        kind: 'success',
+        text: applyNow
+          ? `记忆整合已执行（${summary}，实际归档/取代 ${r.archived} 条）。`
+          : `记忆整合预览（${summary}）。确认执行请输入：/memory consolidate apply`,
+      }
+    }
+
+    if (action === 'vectorize') {
+      const r = await mem().processPendingSemanticEmbeddingsAsync({ limit: 50, budgetMs: 30000 })
+      return {
+        kind: 'success',
+        text: r.deferred
+          ? `语义向量化暂缓（纯本地 FTS5 模式，队列保留 ${r.pending} 条；配置 DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=ollama 可启用本机零外发向量）。`
+          : `语义向量化完成：成功 ${r.processed} 条，失败 ${r.failed} 条，剩余待处理 ${r.pending} 条。`,
+      }
+    }
+
+    return { kind: 'error', text: `未知子命令 "${action}"。输入 /memory help 查看支持的命令。` }
+  } catch (err) {
+    return { kind: 'error', text: 'dsh-memory 命令执行失败：' + (err instanceof Error ? err.message : String(err)) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Loopback-only Web API 路由（供侧边栏「长期记忆」检视面板调用）
+// ---------------------------------------------------------------------------
+function isLoopbackRequest(request) {
+  const address = request?.socket?.remoteAddress
+  if (address !== '127.0.0.1' && address !== '::1' && address !== '::ffff:127.0.0.1') return false
+  const host = request?.headers?.host
+  if (typeof host !== 'string') return false
+  let hostUrl
+  try { hostUrl = new URL('http://' + host) } catch { return false }
+  if (hostUrl.hostname !== '127.0.0.1' && hostUrl.hostname !== 'localhost' && hostUrl.hostname !== '[::1]') return false
+  if (request.headers['sec-fetch-site'] === 'cross-site') return false
+  const origin = request.headers.origin
+  if (origin === undefined) return true
+  try { return new URL(origin).host === hostUrl.host } catch { return false }
+}
+
+function readJsonBody(req, maxBytes = 64 * 1024) {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks = []
+    let size = 0
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > maxBytes) {
+        rejectBody(new Error('request body too large'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try { resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')) }
+      catch (err) { rejectBody(err) }
+    })
+    req.on('error', rejectBody)
+  })
+}
+
+function writeJson(res, status, payload) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  res.end(JSON.stringify(payload))
+}
+
+function makeWebRoutes(ctx) {
+  return [{
+    kind: 'prefix',
+    path: API,
+    handler: async (req, res) => {
+      if (!isLoopbackRequest(req)) {
+        writeJson(res, 403, { error: 'loopback access only' })
+        return
+      }
+      const method = req.method || 'GET'
+      const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      const rest = parsedUrl.pathname.slice(API.length) || '/'
+      const q = parsedUrl.searchParams
+
+      try {
+        if (method === 'GET' && rest === '/status') {
+          const s = await mem().statusAsync()
+          writeJson(res, 200, { ...s, biliCoexistence: detectBiliCoexistence(ctx) })
+          return
+        }
+        if (method === 'GET' && rest === '/list') {
+          const rawStatus = q.get('status') || 'active'
+          const status = rawStatus === 'all' ? null : rawStatus
+          const now = Date.now()
+          const rows = await mem().listMemoriesAsync({
+            scope: q.get('scope') || undefined,
+            kind: q.get('kind') || undefined,
+            status,
+            includeExpired: q.get('includeExpired') === '1',
+            limit: Math.min(200, Math.max(1, Number(q.get('limit')) || 50)),
+            now,
+          })
+          const enriched = rows.map((r) => ({
+            ...r,
+            activation: +cognitiveActivation(r, now).activation.toFixed(4),
+          }))
+          writeJson(res, 200, { count: enriched.length, memories: enriched })
+          return
+        }
+        if (method === 'GET' && rest === '/search') {
+          const query = q.get('query') || ''
+          const k = Math.min(20, Math.max(1, Number(q.get('k')) || 10))
+          const { hits, freshness, effectiveMode, requestedMode, fallbackReason } = await mem().searchDetailed(query, k, {
+            scope: q.get('scope') || undefined,
+            domain: q.get('domain') || 'all',
+          })
+          writeJson(res, 200, {
+            mode: effectiveMode,
+            requestedMode,
+            fallbackReason,
+            hits: hits.map(searchHitView),
+            freshnessNote: freshness.note,
+          })
+          return
+        }
+        if (method === 'GET' && rest === '/recall') {
+          const id = q.get('id') || undefined
+          const key = q.get('key') || undefined
+          const scope = q.get('scope') || 'global'
+          const r = await mem().recallAsync(key, scope, {
+            id,
+            includeHistory: q.get('includeHistory') === '1',
+            touch: false,
+          })
+          writeJson(res, 200, r ? { found: true, ...r } : { found: false })
+          return
+        }
+        if (method === 'POST' && rest === '/forget') {
+          const body = await readJsonBody(req)
+          if (!body.key) { writeJson(res, 400, { error: 'key is required' }); return }
+          const out = await mem().forgetAsync(body.key, body.scope || 'global', { hard: body.hard === true })
+          writeJson(res, 200, { forgotten: out.deleted > 0, ...out })
+          return
+        }
+        if (method === 'POST' && rest === '/consolidate') {
+          const body = await readJsonBody(req)
+          const out = await mem().consolidateAsync({
+            scope: body.scope || undefined,
+            dryRun: body.dryRun !== false,
+          })
+          writeJson(res, 200, out)
+          return
+        }
+        writeJson(res, 404, { error: 'not found' })
+      } catch (err) {
+        writeJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
+      }
+    },
+  }]
+}
+
 export function apply(ctx) {
   const disposers = []
   ctx.effect(
     () => {
-      for (const tool of tools()) {
+      for (const tool of activeTools()) {
         disposers.push(ctx.tools.register(tool))
       }
-      const disposeSection = ctx.systemPrompt.section({ name: 'plugin:dsh-memory', order: SECTION_ORDER, text: GUIDANCE, interpolate: false })
+      const guidanceText = buildGuidance(ctx)
+      const disposeSection = ctx.systemPrompt.section({ name: 'plugin:dsh-memory', order: SECTION_ORDER, text: guidanceText, interpolate: false })
       return () => {
-        for (const d of disposers) d()
+        for (const d of disposers.splice(0)) {
+          if (typeof d === 'function') d()
+        }
         disposeSection()
       }
     },
     'dsh-memory: tools',
   )
+
+  // 可选服务注入：全部走软探测（typeof ctx.inject / 属性存在性），保证 headless TUI、老版宿主或测试桩 100% 兼容不报错。
+  const registerCommands = (cmdService) => {
+    if (!cmdService || typeof cmdService.register !== 'function') return undefined
+    return cmdService.register({
+      name: 'memory',
+      description: '查看或管理 dsh-memory 长期记忆（status / context / list / search / index / consolidate / vectorize）',
+      handler: (invocation) => handleMemorySlashCommand(invocation, ctx),
+    })
+  }
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['commands'], (sub) => {
+      if (typeof sub.effect === 'function') {
+        sub.effect(() => {
+          const off = registerCommands(sub.commands)
+          return () => { if (typeof off === 'function') off() }
+        }, 'dsh-memory: slash-commands')
+      } else {
+        registerCommands(sub.commands)
+      }
+    })
+
+    ctx.inject(['webServer'], (sub) => {
+      const ws = sub.webServer
+      if (!ws || typeof ws.register !== 'function') return
+      if (typeof sub.effect === 'function') {
+        sub.effect(() => {
+          const routeDisposers = makeWebRoutes(ctx).map((route) => ws.register(route))
+          return () => { for (const off of routeDisposers) if (typeof off === 'function') off() }
+        }, 'dsh-memory: web-routes')
+      } else {
+        for (const route of makeWebRoutes(ctx)) ws.register(route)
+      }
+    })
+
+    if (typeof ctx.on === 'function') {
+      const onEvent = ctx.on.bind(ctx)
+      ctx.inject(['llm'], () => {
+        onEvent('llm/stream', (options, next) => {
+          try { attachTurn1WorkingMemory(ctx, options) } catch { /* never block model stream */ }
+          return next()
+        })
+      })
+    }
+  } else {
+    if (ctx.commands) registerCommands(ctx.commands)
+    if (ctx.webServer && typeof ctx.webServer.register === 'function') {
+      for (const route of makeWebRoutes(ctx)) ctx.webServer.register(route)
+    }
+    if (typeof ctx.on === 'function') {
+      ctx.on('llm/stream', (options, next) => {
+        try { attachTurn1WorkingMemory(ctx, options) } catch { /* never block model stream */ }
+        return next()
+      })
+    }
+  }
 }

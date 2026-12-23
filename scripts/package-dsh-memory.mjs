@@ -25,7 +25,7 @@ if (process.platform !== 'win32' || process.arch !== 'x64') {
 }
 
 // Only package the plugin entry, its worker entry points and reachable modules.
-const sourceFiles = ['index.js', 'lib/semantic-embedding-worker.mjs'].map(file => join(pluginDir, file))
+const sourceFiles = ['index.js', 'lib/client.js', 'lib/semantic-embedding-worker.mjs'].map(file => join(pluginDir, file))
 const shared = new Map()
 const seen = new Set()
 const queue = [...sourceFiles]
@@ -137,7 +137,7 @@ if (resolve(npmArtifact) !== resolve(artifact)) {
 const listing = spawnSync('tar.exe', ['-tf', artifact], { encoding: 'utf8', windowsHide: true })
 if (listing.status !== 0) throw new Error('Cannot inspect npm archive contents.\n' + listing.stderr)
 const entries = listing.stdout.split(/\r?\n/).filter(Boolean)
-for (const expected of ['package/index.js', 'package/package.json', 'package/LICENSE', 'package/cordis.patch.yml', 'package/lib/_shared/tool-registry.mjs', 'package/lib/memory.mjs', 'package/bin/win32-x64/memory-store.node']) {
+for (const expected of ['package/index.js', 'package/lib/client.js', 'package/package.json', 'package/LICENSE', 'package/cordis.patch.yml', 'package/lib/_shared/tool-registry.mjs', 'package/lib/memory.mjs', 'package/bin/win32-x64/memory-store.node']) {
   if (!entries.includes(expected)) throw new Error('Package is missing ' + expected)
 }
 const checksum = createHash('sha256').update(readFileSync(artifact)).digest('hex')

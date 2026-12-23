@@ -2602,6 +2602,193 @@ async function testOllamaLocalEmbeddings() {
 }
 
 // ---------------------------------------------------------------------------
+// 12. v1.2.0 优化套件（SQLite BLOB 缓存 / 无损 chunkId & toFile / 时序演化 / Cordis Hooks & /memory）
+// ---------------------------------------------------------------------------
+async function testV12Optimizations() {
+  const root = path.join(tempRoot, 'v12-opts')
+  const ws = path.join(root, 'ws')
+  const dataDir = path.join(root, 'data')
+  const cacheDir = path.join(root, 'sqlite-cache')
+  fs.mkdirSync(ws, { recursive: true })
+
+  // (a) SQLite BLOB embedding cache + 旧版 emb-*.json 懒迁移清理
+  const embedServer = await startEmbedServer((req, res, body) => {
+    const texts = body?.texts || body?.input || []
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ vectors: texts.map((t) => [String(t).length, 0.5, 0.25, 0.125]) }))
+  })
+  let mem = null
+  try {
+    const provider = new EmbedProvider({
+      apiKey: 'test-k',
+      provider: 'minimax',
+      baseURL: embedServer.base,
+      model: 'embo-01',
+      cacheDir,
+    })
+    // 预埋一个旧版 emb-<sha256>.json 文件，验证懒迁移进 SQLite 后旧小文件自动清除
+    const legacyKey = provider._cacheKey('legacy-cached-text', 'db')
+    fs.mkdirSync(cacheDir, { recursive: true })
+    const legacyPath = path.join(cacheDir, 'emb-' + legacyKey + '.json')
+    fs.writeFileSync(legacyPath, JSON.stringify({ vector: [99, 1, 2, 3] }), 'utf8')
+
+    const vLegacy = await provider.embed('legacy-cached-text', { inputType: 'db' })
+    eq(vLegacy[0], 99, 'sqlite-cache: 旧版 emb-*.json 命中并读取成功')
+    eq(embedServer.requests.length, 0, 'sqlite-cache: 命中旧缓存零网络请求')
+    eq(fs.existsSync(legacyPath), false, 'sqlite-cache: 旧版 emb-*.json 已懒迁移并从磁盘清理')
+    eq(fs.existsSync(path.join(cacheDir, 'embed-cache-v1.sqlite')), true, 'sqlite-cache: 生成单一 SQLite BLOB 缓存库')
+
+    const batchVecs = await provider.embedBatch(['alpha', 'beta', 'legacy-cached-text'], { inputType: 'db' })
+    eq(embedServer.requests.length, 1, 'sqlite-cache: 批量请求仅对未命中的 2 条发 1 次远程调用')
+    eq(embedServer.requests[0].body.texts.length, 2, 'sqlite-cache: 已迁移项直接从 SQLite BLOB 命中')
+    near(batchVecs[0][0], 5, 1e-5, 'sqlite-cache: Float32 BLOB 编解码精度正常')
+    const jsonLeftovers = fs.readdirSync(cacheDir).filter((f) => f.startsWith('emb-') && f.endsWith('.json'))
+    eq(jsonLeftovers.length, 0, 'sqlite-cache: 磁盘不再产生任何 emb-*.json 碎片文件')
+
+    // (b) 二阶段检索无损展开（chunkId + memoryId + toFile 旁路落盘）与 worker-service payload.id 防冲突
+    const longCode = [
+      'export function complexOrderSettlementEngine(order) {',
+      ...Array.from({ length: 30 }, (_, idx) => `  const step_${idx} = (order.amount || 0) + ${idx} * 1.25; // detailed settlement step ${idx}`),
+      '  return "FINAL_SETTLEMENT_VERIFIED_MARKER";',
+      '}',
+    ].join('\n')
+    writeFile(ws, 'src/settlement.mjs', longCode)
+
+    mem = new DshMemory({
+      dataDir,
+      project: 'v12-proj',
+      embedProvider: new EmbedProvider({ provider: 'bigram' }),
+      memoryEmbedProvider: new EmbedProvider({ provider: 'bigram' }),
+    })
+    const idxRes = await mem.indexWorkspaceAsync(ws, { budgetMs: 30000 })
+    eq(idxRes.stoppedBy, 'done', 'v12: 索引含长函数的代码文件完成')
+
+    const searchRes = await mem.searchDetailed('FINAL_SETTLEMENT_VERIFIED_MARKER', 5, { domain: 'workspace', mode: 'bm25' })
+    ok(searchRes.hits.length >= 1, 'v12: 检索命中长代码分块')
+    const topChunkId = searchRes.hits[0].id
+    ok(typeof topChunkId === 'string' && topChunkId.startsWith('file:'), 'v12: 命中携带精确 chunkId', topChunkId)
+
+    const expandedChunk = await mem.recallAsync(null, 'global', { id: topChunkId })
+    eq(expandedChunk?.sourceType, 'workspace', 'v12: recallAsync(id=chunkId) 无损展开工作区分块')
+    ok(String(expandedChunk?.text || '').includes('FINAL_SETTLEMENT_VERIFIED_MARKER'), 'v12: 展开分块包含完整尾部标记')
+
+    const fileBypass = await mem.recallAsync(null, 'global', { id: topChunkId, toFile: true })
+    ok(Boolean(fileBypass?.filePath) && fs.existsSync(fileBypass.filePath), 'v12: toFile=true 旁路落盘生成本地文件', fileBypass?.filePath)
+    ok(fs.readFileSync(fileBypass.filePath, 'utf8').includes('FINAL_SETTLEMENT_VERIFIED_MARKER'), 'v12: 旁路落盘文件包含完整未截断正文')
+
+    // (c) 时序演化标注（近期覆盖的记忆在工作记忆装配时自动提示已取代旧结论）
+    await mem.rememberAsync('ipc-protocol', '使用 payload 展开透传 id 字段', 'v12-scope', {
+      kind: 'decision', memoryClass: 'fact', evidence: 'v1 design',
+    })
+    const updatedDecision = await mem.rememberAsync('ipc-protocol', '使用独立 _workerRequestId 隔离业务 payload.id', 'v12-scope', {
+      kind: 'decision', memoryClass: 'fact', evidence: 'lib/worker-service.mjs',
+    })
+    const recalledById = await mem.recallAsync(null, 'v12-scope', { id: updatedDecision.id, includeHistory: true })
+    eq(recalledById?.key, 'ipc-protocol', 'v12: recallAsync 支持按 mem_* ID 精确读取并跨过 worker id 冲突')
+    eq(recalledById?.history?.length, 1, 'v12: 按 ID 读取同样支持 includeHistory 取代链')
+
+    const assembled = await mem.assembleContextAsync({ scope: 'v12-scope', tokenBudget: 1200 })
+    ok(assembled.text.includes('已取代旧版：使用 payload 展开透传 id 字段'),
+      'v12: 工作记忆自动附带近期覆盖演化提示（防模型回退旧方案）', assembled.text)
+
+    // (d) DSH Cordis 插件增强：/memory 斜杠命令、Turn-1 首轮自动装配（跳过未 seed 的 Subagent）、billion-context 协同与 compact 模式
+    const savedMemoryDir = process.env.DSH_MEMORY_DIR
+    const savedDefaultScope = process.env.DSH_MEMORY_DEFAULT_SCOPE
+    const savedBili = process.env.BILLION_CONTEXT_NATIVE
+    const savedToolMode = process.env.DSH_MEMORY_TOOL_MODE
+    process.env.DSH_MEMORY_DIR = dataDir
+    process.env.DSH_MEMORY_DEFAULT_SCOPE = 'v12-scope'
+    process.env.BILLION_CONTEXT_NATIVE = 'dsh'
+    let loadedPlugin = null
+    try {
+      const pluginUrl = pathToFileURL(path.join(repoRoot, 'plugins', 'dsh-memory', 'index.js')).href + '?v12-test=' + Date.now()
+      const plugin = await import(pluginUrl)
+      loadedPlugin = plugin
+
+      let registeredCommand = null
+      let registeredGuidance = ''
+      let streamHook = null
+      const registeredTools = []
+      const registeredRoutes = []
+
+      const mockAgents = new Map([
+        ['sid-main', { session: { id: 'sid-main', header: {} } }],
+        ['sid-subagent', { session: { id: 'sid-subagent', header: { parentSession: 'sid-main', isSeeded: false } } }],
+        ['sid-fork', { session: { id: 'sid-fork', header: { parentSession: 'sid-main', isSeeded: true } } }],
+      ])
+
+      const mockCtx = {
+        effect: (fn) => { fn(); return () => {} },
+        tools: { register: (t) => { registeredTools.push(t); return () => {} } },
+        systemPrompt: { section: (sec) => { registeredGuidance = sec.text; return () => {} } },
+        commands: { register: (cmd) => { registeredCommand = cmd; return () => {} } },
+        webServer: { register: (route) => { registeredRoutes.push(route); return () => {} } },
+        agents: { get: (sid) => mockAgents.get(sid) },
+        on: (event, listener) => { if (event === 'llm/stream') streamHook = listener },
+      }
+      plugin.apply(mockCtx)
+
+      eq(registeredTools.length, 10, 'v12 plugin: 默认 full 模式保持 10 个工具完整兼容')
+      ok(registeredGuidance.includes('【billion-context 协同纪律】'), 'v12 plugin: 检测到 BILLION_CONTEXT_NATIVE=dsh 时自动激活折叠沉淀协同提示')
+      ok(Boolean(registeredCommand) && registeredCommand.name === 'memory', 'v12 plugin: 注册 /memory 原生斜杠命令')
+      eq(registeredRoutes.length, 1, 'v12 plugin: 注册 /api/dsh-memory Web 检视路由')
+      eq(typeof streamHook, 'function', 'v12 plugin: 注册 llm/stream 首轮预热钩子')
+
+      // 测试 /memory status 与 /memory context 斜杠命令
+      const cmdStatus = await registeredCommand.handler({ rawInput: '/memory status' })
+      eq(cmdStatus.kind, 'success', 'v12 command: /memory status 返回 success')
+      ok(cmdStatus.text.includes('billion-context=已检测并激活'), 'v12 command: /memory status 显示 billion-context 协同状态', cmdStatus.text)
+
+      const cmdCtx = await registeredCommand.handler({ rawInput: '/memory context v12-scope' })
+      eq(cmdCtx.kind, 'success', 'v12 command: /memory context 返回工作记忆预览')
+      ok(cmdCtx.text.includes('ipc-protocol'), 'v12 command: /memory context 包含当前 scope 记忆')
+
+      // 测试 Turn-1 自动预热：普通主会话注入且后续轮次前缀恒定；Subagent 跳过；purpose 辅助请求跳过
+      const subMsgs = [{ role: 'user', content: 'subagent narrow task' }]
+      streamHook({ sessionId: 'sid-subagent', messages: subMsgs }, () => [])
+      eq(subMsgs[0].content, 'subagent narrow task', 'v12 hook: 未 seed 的临时 Subagent 跳过全局工作记忆注入')
+
+      const auxMsgs = [{ role: 'user', content: 'generate title' }]
+      streamHook({ sessionId: 'sid-main', purpose: 'session-title', messages: auxMsgs }, () => [])
+      eq(auxMsgs[0].content, 'generate title', 'v12 hook: 带 purpose 的宿主辅助请求跳过注入')
+
+      const mainMsgs = [{ role: 'user', content: '排查 worker 超时问题' }]
+      streamHook({ sessionId: 'sid-main', messages: mainMsgs }, () => [])
+      ok(mainMsgs[0].content.startsWith('<dsh-memory-bootstrap scope="v12-scope">'),
+        'v12 hook: 主会话 Turn-1 自动预热并锚定首条 user 消息头部')
+      const turn1Snapshot = mainMsgs[0].content
+      mainMsgs.push({ role: 'assistant', content: '好的' }, { role: 'user', content: '继续' })
+      streamHook({ sessionId: 'sid-main', messages: mainMsgs }, () => [])
+      eq(mainMsgs[0].content, turn1Snapshot, 'v12 hook: Turn-2 重放时首条消息字节 100% 恒定（不重复包裹、不击穿 Prefix Cache）')
+
+      // 测试 compact 工具收敛模式（6 核心工具）
+      process.env.DSH_MEMORY_TOOL_MODE = 'compact'
+      const compactTools = []
+      plugin.apply({
+        effect: (fn) => { fn(); return () => {} },
+        tools: { register: (t) => { compactTools.push(t); return () => {} } },
+        systemPrompt: { section: () => () => {} },
+      })
+      eq(compactTools.length, 6, 'v12 plugin: DSH_MEMORY_TOOL_MODE=compact 收敛为 6 个高频核心工具（运维下沉至 /memory）')
+    } finally {
+      try { loadedPlugin?.closeMemory?.() } catch { /* ignore */ }
+      await sleep(200)
+      if (savedMemoryDir === undefined) delete process.env.DSH_MEMORY_DIR
+      else process.env.DSH_MEMORY_DIR = savedMemoryDir
+      if (savedDefaultScope === undefined) delete process.env.DSH_MEMORY_DEFAULT_SCOPE
+      else process.env.DSH_MEMORY_DEFAULT_SCOPE = savedDefaultScope
+      if (savedBili === undefined) delete process.env.BILLION_CONTEXT_NATIVE
+      else process.env.BILLION_CONTEXT_NATIVE = savedBili
+      if (savedToolMode === undefined) delete process.env.DSH_MEMORY_TOOL_MODE
+      else process.env.DSH_MEMORY_TOOL_MODE = savedToolMode
+    }
+  } finally {
+    try { mem?.close() } catch { /* ignore */ }
+    await embedServer.close().catch(() => {})
+  }
+}
+
+// ---------------------------------------------------------------------------
 // runner
 // ---------------------------------------------------------------------------
 try {
@@ -2616,6 +2803,7 @@ try {
   await group('9. DSH 插件与 MCP 工具契约', testToolContract)
   await group('10. Pluggable VectorBackend & QdrantVectorStore', testPluggableVectorBackend)
   await group('11. 本机 Ollama / 回环 embedding', testOllamaLocalEmbeddings)
+  await group('12. v1.2.0 架构优化（SQLite 缓存 / 无损展开 / 演化链 / Cordis Hooks）', testV12Optimizations)
 } finally {
   console.log('\n================ TEST SUMMARY ================')
   for (const entry of groups) {

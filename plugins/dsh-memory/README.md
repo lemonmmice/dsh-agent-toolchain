@@ -98,6 +98,15 @@ dsh plugin --profile web add (Resolve-Path $file).Path
 
 </details>
 
+## What's New in v1.2.0 (Cordis Lifecycle, Lossless Expansion & `billion-context` Synergy)
+
+- **Prefix-Cache-Safe Turn-1 Auto-Bootstrap**: Automatically attaches scoped working memory once on the first user turn via DSH Cordis `llm/stream` (skipping unseeded subagents and auxiliary host calls, and keeping byte-identical prefix stability across subsequent turns). Set `DSH_MEMORY_AUTO_CONTEXT=0` to disable.
+- **Two-Stage Lossless Expansion & `toFile` Bypass**: `memory_search` returns exact `id` / `chunkId` (`mem_*` or `file:*#n`). Call `memory_recall(id=...)` to expand full untruncated source chunks or evidence, or pass `toFile=true` to materialize large records to disk without polluting the conversation prefix cache.
+- **Native `/memory` Slash Command & Compact Tool Mode**: Run `/memory status`, `/memory context [scope]`, `/memory list [scope]`, `/memory search <query>`, `/memory index <absPath>`, `/memory consolidate [apply]`, or `/memory vectorize` directly in DSH. Set `DSH_MEMORY_TOOL_MODE=compact` to expose only the 6 core runtime tools to the model while keeping admin ops on `/memory`.
+- **`billion-context` Coexistence Synergy**: Detects `billion-context` (`BILLION_CONTEXT_NATIVE=dsh` / `compress` tool) and activates pre-fold persistence guidance so verified root causes and decisions are saved to long-term SQLite before short-term turns are folded.
+- **Temporal Supersede Annotations & Web GUI Panel**: `memory_context` highlights recently superseded rules so agents do not revert to deprecated patterns; DSH Web GUI gains a **「长期记忆」** sidebar panel (`exports["./client"]`).
+- **SQLite BLOB Embedding Cache**: Replaces thousands of `emb-*.json` files with `embed-cache-v1.sqlite` (`Float32Array` BLOBs + lazy migration of legacy JSON files).
+
 ## Deployment modes
 
 | Mode | Setup | Retrieval | Data path |

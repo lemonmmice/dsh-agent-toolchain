@@ -745,10 +745,59 @@ export class MemoryStorageV2 {
     return memory;
   }
 
-  /** 按 ID 取单条记忆（包含已归档/已取代版本）。 */
-  getMemoryById(id) {
+  /** 按 ID 取单条记忆（包含已归档/已取代版本）；includeHistory 时附带取代历史链。 */
+  getMemoryById(id, { touch = false, includeHistory = false, now = Date.now() } = {}) {
     this._assertOpen();
-    return memoryRow(this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id));
+    let row = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id);
+    if (!row) return null;
+    if (touch) {
+      this.db.prepare("UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?")
+        .run(finiteNumber(now, Date.now()), row.id);
+      row = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(row.id);
+    }
+    const memory = memoryRow(row);
+    if (includeHistory && memory) {
+      const history = [];
+      const visited = new Set([memory.id]);
+      let cursor = memory.supersedesId;
+      while (cursor && !visited.has(cursor)) {
+        visited.add(cursor);
+        const old = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(cursor);
+        if (!old) break;
+        history.push(memoryRow(old));
+        cursor = old.supersedes_id ?? null;
+      }
+      memory.history = history;
+    }
+    return memory;
+  }
+
+  /** 按分块 ID 精确读取工作区分块全文（供二阶段无损展开/落盘使用）。 */
+  getChunkById(id) {
+    this._assertOpen();
+    const row = this.db.prepare("SELECT * FROM chunks WHERE id = ?").get(String(id ?? ""));
+    if (!row) return null;
+    return {
+      id: row.id,
+      project: row.project,
+      absPath: row.abs_path,
+      relPath: row.rel_path,
+      rootDir: row.root_dir,
+      chunkIndex: row.chunk_index,
+      startLine: row.start_line,
+      endLine: row.end_line,
+      symbolName: row.symbol_name,
+      symbolKind: row.symbol_kind,
+      headingPath: row.heading_path,
+      language: row.language,
+      text: row.text,
+      textLength: row.text_length,
+      contentHash: row.content_hash,
+      indexVersion: row.index_version,
+      embedSource: row.embed_source,
+      embedModel: row.embed_model,
+      indexedAt: row.indexed_at,
+    };
   }
 
   listPendingSemanticEmbeddings({ limit = 20 } = {}) {

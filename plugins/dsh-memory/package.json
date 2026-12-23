@@ -1,7 +1,7 @@
 {
   "name": "@dsh-agent-toolchain/dsh-memory",
   "description": "Local-first long-term memory for DSH agents with structured facts, semantic memories, and hybrid workspace search.",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
   "main": "index.js",
   "files": [
@@ -26,6 +26,9 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
     }
   },
   "license": "(MIT AND Apache-2.0)",
@@ -47,5 +50,11 @@
     "qdrant",
     "ollama",
     "hybrid-search"
-  ]
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./lib/client.js",
+    "./lib/*": "./lib/*",
+    "./package.json": "./package.json"
+  }
 }

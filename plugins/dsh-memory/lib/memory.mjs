@@ -257,9 +257,17 @@ export function assembleWorkingMemory(storage, {
     }
   }
   const activationOf = new Map();
+  const supersedeIds = [];
+  const RECENT_SUPERSEDE_MS = 7 * 86_400_000;
   for (const memory of memories.values()) {
     activationOf.set(memory.id, cognitiveActivation(memory, current));
+    if (memory.supersedesId && Number.isFinite(Number(memory.updatedAt)) && (current - Number(memory.updatedAt)) <= RECENT_SUPERSEDE_MS) {
+      supersedeIds.push(memory.supersedesId);
+    }
   }
+  const supersededMap = supersedeIds.length && typeof storage.getMemoriesByIds === "function"
+    ? storage.getMemoriesByIds(supersedeIds)
+    : new Map();
 
   const scopePriority = (memory) => (memory.scope === currentScope ? 0 : 1);
   const tier1 = [...memories.values()]
@@ -365,10 +373,17 @@ export function assembleWorkingMemory(storage, {
       tier,
     };
     // 一条记忆压成一行：换行会破坏 Markdown 列表结构，也浪费预算。
+    // 时序演化标注（吸收 billion-context LongMemEval KU 优势）：近期发生覆盖时显式标注旧结论已被取代，防止模型回退老方案。
+    const prior = memory.supersedesId ? supersededMap.get(memory.supersedesId) : null;
+    if (prior) {
+      item.supersededValue = String(prior.value ?? "").slice(0, 120);
+    }
     const compact = String(memory.value ?? "").replace(/\s+/g, " ").trim();
     const evidence = typeof item.evidence === "string" ? item.evidence : "";
+    const priorSnippet = prior ? String(prior.value ?? "").replace(/\s+/g, " ").trim().slice(0, 60) : "";
     const line = `- [${item.memoryClass || "fact"}] (${item.kind}) ${item.key}: ${compact.slice(0, 300)}`
-      + (evidence ? ` 证据：${evidence.replace(/\s+/g, " ").slice(0, 100)}` : "");
+      + (evidence ? ` 证据：${evidence.replace(/\s+/g, " ").slice(0, 100)}` : "")
+      + (priorSnippet && priorSnippet !== compact.slice(0, 60) ? ` （已取代旧版：${priorSnippet}${String(prior.value ?? "").length > 60 ? "…" : ""}）` : "");
     const cost = estimateTokens(line);
     if (usedTokens + cost > budget) {
       omittedCount++;
@@ -1282,7 +1297,86 @@ export class DshMemory {
     return { processed, failed, pending: remaining, deferred: false, failures: failures.slice(0, 5) };
   }
 
-  recall(key, scope = "global", { includeHistory = false, touch = true } = {}) {
+  /**
+   * 将完整无损记录旁路落盘到 dataDir/expanded/，避免超长证据或代码分块直接灌入对话打爆 Prefix Cache。
+   */
+  _materializeToFile(record) {
+    if (!record) return null;
+    const expandedDir = path.join(this.dataDir, "expanded");
+    fs.mkdirSync(expandedDir, { recursive: true });
+    const rawId = String(record.id || record.key || "item");
+    const safeStem = rawId.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 48);
+    const digest = createHash("sha256").update(rawId).digest("hex").slice(0, 12);
+    const outPath = path.join(expandedDir, `${safeStem}-${digest}.md`);
+    let content;
+    if (record.sourceType === "workspace") {
+      const range = Number.isFinite(Number(record.startLine))
+        ? `L${record.startLine}${Number.isFinite(Number(record.endLine)) ? "-L" + record.endLine : ""}`
+        : "";
+      content = [
+        `# Workspace Chunk: ${record.relPath || record.absPath} ${range}`.trim(),
+        `- chunkId: ${record.id}`,
+        record.symbolName ? `- symbol: ${record.symbolName} (${record.symbolKind || "symbol"})` : null,
+        record.headingPath ? `- section: ${record.headingPath}` : null,
+        record.rootDir ? `- root: ${record.rootDir}` : null,
+        "",
+        String(record.text ?? ""),
+      ].filter((line) => line !== null).join("\n");
+    } else {
+      content = [
+        `# Memory: ${record.scope || "global"}/${record.key || record.id}`,
+        `- id: ${record.id}`,
+        `- kind: ${record.kind || "fact"} (${record.memoryClass || "fact"})`,
+        record.reason ? `- reason: ${record.reason}` : null,
+        record.evidence ? `- evidence: ${typeof record.evidence === "string" ? record.evidence : JSON.stringify(record.evidence)}` : null,
+        record.expiresAt ? `- expiresAt: ${record.expiresAt}` : null,
+        "",
+        String(record.value ?? ""),
+      ].filter((line) => line !== null).join("\n");
+      if (Array.isArray(record.history) && record.history.length) {
+        content += "\n\n## Supersede History\n" + record.history.map((h) =>
+          `- [${h.updatedAt ? new Date(Number(h.updatedAt)).toISOString() : "?"}] ${String(h.value ?? "")}`
+        ).join("\n");
+      }
+    }
+    fs.writeFileSync(outPath, content, "utf8");
+    const fullText = String(record.sourceType === "workspace" ? (record.text ?? "") : (record.value ?? ""));
+    return {
+      ...record,
+      filePath: outPath,
+      writtenBytes: Buffer.byteLength(content, "utf8"),
+      totalChars: fullText.length,
+    };
+  }
+
+  recall(key, scope = "global", { id = null, includeHistory = false, touch = true, toFile = false } = {}) {
+    const targetId = typeof id === "string" && id.trim() ? id.trim() : null;
+    if (targetId) {
+      if (targetId.startsWith("file:")) {
+        const chunk = this.storage.getChunkById(targetId);
+        if (!chunk) return null;
+        const wrapped = { sourceType: "workspace", ...chunk };
+        return toFile ? this._materializeToFile(wrapped) : wrapped;
+      }
+      let byId;
+      try {
+        byId = this.storage.getMemoryById(targetId, { touch, includeHistory });
+      } catch (error) {
+        if (touch && isBusyError(error)) byId = this.storage.getMemoryById(targetId, { touch: false, includeHistory });
+        else throw error;
+      }
+      if (byId) {
+        const decorated = { sourceType: "memory", ...decorateMemory(byId) };
+        return toFile ? this._materializeToFile(decorated) : decorated;
+      }
+      const chunk = this.storage.getChunkById(targetId);
+      if (chunk) {
+        const wrapped = { sourceType: "workspace", ...chunk };
+        return toFile ? this._materializeToFile(wrapped) : wrapped;
+      }
+      return null;
+    }
+    if (!key) return null;
     let memory;
     try {
       memory = this.storage.getActiveMemory(key, scope, { touch, includeHistory });
@@ -1294,17 +1388,22 @@ export class DshMemory {
         throw error;
       }
     }
-    return decorateMemory(memory);
+    const decorated = decorateMemory(memory);
+    if (!decorated) return null;
+    return toFile ? this._materializeToFile(decorated) : decorated;
   }
 
   async recallAsync(key, scope = "global", options = {}) {
-    return (await this.readService().call({
+    const value = (await this.readService().call({
       action: "recall",
-      key,
+      key: key ?? null,
+      targetId: typeof options.id === "string" && options.id.trim() ? options.id.trim() : null,
       scope,
       includeHistory: options.includeHistory === true,
       touch: options.touch !== false,
     })).value;
+    if (!value) return null;
+    return options.toFile === true ? this._materializeToFile(value) : value;
   }
 
   listMemories(opts = {}) {
