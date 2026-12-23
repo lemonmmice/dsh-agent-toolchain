@@ -1,6 +1,6 @@
 # dsh-memory
 
-[![CI](https://github.com/lemonmmice/dsh-agent-toolchain/actions/workflows/ci.yml/badge.svg)](https://github.com/lemonmmice/dsh-agent-toolchain/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/@dsh-agent-toolchain/dsh-memory.svg)](https://www.npmjs.com/package/@dsh-agent-toolchain/dsh-memory) [Windows x64 v1.1.0](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.1.0/dsh-memory-1.1.0-win32-x64.tgz) · [SHA-256](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.1.0/dsh-memory-1.1.0-win32-x64.tgz.sha256) · [Architecture](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-architecture.md)
+[![CI](https://github.com/lemonmmice/dsh-agent-toolchain/actions/workflows/ci.yml/badge.svg)](https://github.com/lemonmmice/dsh-agent-toolchain/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/@dsh-agent-toolchain/dsh-memory.svg)](https://www.npmjs.com/package/@dsh-agent-toolchain/dsh-memory) [Windows x64 v1.2.0](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.2.0/dsh-memory-1.2.0-win32-x64.tgz) · [SHA-256](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.2.0/dsh-memory-1.2.0-win32-x64.tgz.sha256) · [Architecture](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-architecture.md)
 
 **Give your next coding session the evidence behind the last fix.** Save a verified fact while debugging, then keep the reusable lesson when the work is done. Search both locally without an API key.
 
@@ -76,10 +76,10 @@ For the official Electron desktop app, start it once to finish initialization, q
 dsh plugin --profile desktop add @dsh-agent-toolchain/dsh-memory
 ```
 
-Install directly from the GitHub Release `v1.1.0` archive when you do not want to wait for npm mirror sync:
+Install directly from the GitHub Release `v1.2.0` archive when you do not want to wait for npm mirror sync:
 
 ```powershell
-dsh plugin --profile web add https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.1.0/dsh-memory-1.1.0-win32-x64.tgz
+dsh plugin --profile web add https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.2.0/dsh-memory-1.2.0-win32-x64.tgz
 ```
 
 Restart the profile you installed into. Ask your agent to run `memory_status`. Expect `sqlite-fts5+dshvec` and two `local` embedding endpoints. If the profile already loads a source copy, remove the duplicate registration before installing.
@@ -90,7 +90,7 @@ Restart the profile you installed into. Ask your agent to run `memory_status`. E
 Download both links above into the same directory. Run in PowerShell from that directory.
 
 ```powershell
-$file = 'dsh-memory-1.1.0-win32-x64.tgz'
+$file = 'dsh-memory-1.2.0-win32-x64.tgz'
 $expected = (Get-Content "$file.sha256" -Raw).Split(' ')[0]
 if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
 dsh plugin --profile web add (Resolve-Path $file).Path
