@@ -1339,6 +1339,9 @@ server.tool(
         tags: args.tags,
         pinned: args.pinned === true,
         supersedes: args.supersedes,
+        notApplicableWhen: args.notApplicableWhen,
+        dedupe: args.dedupe,
+        anchorDates: args.anchorDates,
         source: producerNow(),
       })
       return jtext({ saved: true, ...row })

@@ -8,7 +8,7 @@
 //   2. cognitiveActivation —— 记忆不是"新就好"。艾宾浩斯遗忘曲线给出指数衰减
 //      recency（exp(-λ·age)），ACT-R 的 base-level activation 用访问次数给出
 //      reinforcement（0.15·log1p(count)，封顶 1.5），再乘重要性、置信度与过期
-//      惩罚，得到 0..1.5 的激活度。λ 按记忆类型区分：约定/流程衰减最慢，
+//      惩罚，得到 0..1.5 的激活度。λ 按记忆类型区分：约定/避坑/流程衰减最慢，
 //      调试记录衰减最快（它只对当下有用）。
 //   3. applyDiversityAndCap —— 纯按分数取 top-k 会被同一文件/同一主题刷屏。
 //      MMR（Maximal Marginal Relevance）在"相关"和"与已选结果不重复"之间做
@@ -90,10 +90,11 @@ export function rrfFuse({
 
 /**
  * 艾宾浩斯/ACT-R 混合时间衰减系数 λ（单位：1/天）。
- * 约定与流程是"长期契约"，衰减最慢；调试记录只在当下有用，衰减最快。
+ * 约定、永久避坑（pitfall）与流程是"长期契约/防重蹈覆辙"，衰减最慢；调试记录只在当下有用，衰减最快。
  */
 const LAMBDA_BY_KIND = Object.freeze({
   convention: 0.002,
+  pitfall: 0.0025,
   procedural: 0.004,
   decision: 0.005,
   fact: 0.01,

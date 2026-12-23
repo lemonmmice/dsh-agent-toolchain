@@ -92,7 +92,8 @@ CREATE TABLE IF NOT EXISTS memories(
   valid_to INTEGER,
   has_vector INTEGER NOT NULL DEFAULT 0,
   memory_class TEXT NOT NULL DEFAULT 'fact',
-  evidence_json TEXT
+  evidence_json TEXT,
+  not_applicable_when TEXT
 );
 CREATE INDEX IF NOT EXISTS memories_scope_key_status ON memories(scope, key, status);
 CREATE INDEX IF NOT EXISTS memories_scope_status_kind ON memories(scope, status, kind);
@@ -231,6 +232,7 @@ function memoryRow(row) {
     source: parseJson(row.source_json, null),
     memoryClass: row.memory_class === "semantic" ? "semantic" : "fact",
     evidence: parseJson(row.evidence_json, null),
+    notApplicableWhen: row.not_applicable_when ?? null,
     accessCount: finiteNumber(row.access_count, 0),
     lastAccessedAt: row.last_accessed_at ?? null,
     createdAt: row.created_at,
@@ -272,6 +274,7 @@ export class MemoryStorageV2 {
       this.db.exec("BEGIN IMMEDIATE");
       this._ensureColumn("memories", "memory_class", "TEXT NOT NULL DEFAULT 'fact'");
       this._ensureColumn("memories", "evidence_json", "TEXT");
+      this._ensureColumn("memories", "not_applicable_when", "TEXT");
       this.db.exec("CREATE INDEX IF NOT EXISTS memories_scope_class_status ON memories(scope, memory_class, status)");
       this._migrateMemoryClassification();
       this.db.prepare("INSERT INTO schema_meta(key,value) VALUES('schema_version','3') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
@@ -309,7 +312,7 @@ export class MemoryStorageV2 {
     const now = Date.now();
     this.db.prepare(`
         UPDATE memories
-        SET memory_class = CASE WHEN kind IN ('convention', 'procedural') THEN 'semantic' ELSE 'fact' END
+        SET memory_class = CASE WHEN kind IN ('convention', 'procedural', 'pitfall') THEN 'semantic' ELSE 'fact' END
       `).run();
       this.db.prepare(`
         INSERT OR IGNORE INTO memory_embedding_jobs(memory_id,status,created_at,updated_at)
@@ -365,6 +368,7 @@ export class MemoryStorageV2 {
   }
 
   _insertMemoryFts(memory) {
+    const extra = memory.notApplicableWhen ? " " + String(memory.notApplicableWhen) : "";
     this.db.prepare(
       "INSERT INTO memories_fts(id,scope,key_tokens,tags_tokens,body_tokens) VALUES(?,?,?,?,?)",
     ).run(
@@ -372,7 +376,7 @@ export class MemoryStorageV2 {
       memory.scope,
       tokenizeForIndex(memory.key),
       tokenizeForIndex(memory.tags.join(" ")),
-      tokenizeForIndex(memory.value + " " + memory.reason),
+      tokenizeForIndex(memory.value + " " + memory.reason + extra),
     );
   }
 
@@ -623,7 +627,7 @@ export class MemoryStorageV2 {
   saveMemory({
     scope = "global", key, value, kind = "fact", reason = "", tags = [], importance = 0.5,
     confidence = 0.8, pinned = false, expiresAt = null, source = null, supersedesId = null,
-    memoryClass = null, evidence = null, denseVector = null, now = Date.now(),
+    memoryClass = null, evidence = null, notApplicableWhen = null, denseVector = null, now = Date.now(),
   } = {}) {
     this._assertOpen();
     const scopeText = String(scope || "global");
@@ -636,7 +640,7 @@ export class MemoryStorageV2 {
     const expires = timestamp(expiresAt);
     const normalizedKind = String(kind || "fact");
     const normalizedClass = memoryClass == null
-      ? (normalizedKind === "convention" || normalizedKind === "procedural" ? "semantic" : "fact")
+      ? (normalizedKind === "convention" || normalizedKind === "procedural" || normalizedKind === "pitfall" ? "semantic" : "fact")
       : String(memoryClass);
     if (!new Set(["fact", "semantic"]).has(normalizedClass)) {
       throw new TypeError("memoryClass must be fact or semantic");
@@ -647,6 +651,9 @@ export class MemoryStorageV2 {
     const newId = "mem_" + randomUUID();
     const sourceJson = source == null ? null : jsonText(source, null);
     const evidenceJson = evidence == null ? null : jsonText(evidence, null);
+    const notApplicableText = notApplicableWhen == null || String(notApplicableWhen).trim() === ""
+      ? null
+      : String(notApplicableWhen).trim();
     const importanceValue = finiteNumber(importance, 0.5);
     const confidenceValue = finiteNumber(confidence, 0.8);
 
@@ -681,12 +688,12 @@ export class MemoryStorageV2 {
         INSERT INTO memories(
           id,scope,key,value,kind,reason,tags_json,importance,confidence,pinned,status,
           supersedes_id,superseded_by_id,source_json,access_count,last_accessed_at,
-          created_at,updated_at,expires_at,valid_from,valid_to,has_vector,memory_class,evidence_json
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          created_at,updated_at,expires_at,valid_from,valid_to,has_vector,memory_class,evidence_json,not_applicable_when
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       `).run(
         newId, scopeText, keyText, valueText, normalizedKind, reasonText, jsonText(tagList, []),
         importanceValue, confidenceValue, pinned ? 1 : 0, "active", previousId, null, sourceJson,
-        0, null, nowMs, nowMs, expires, nowMs, null, vector ? 1 : 0, normalizedClass, evidenceJson,
+        0, null, nowMs, nowMs, expires, nowMs, null, vector ? 1 : 0, normalizedClass, evidenceJson, notApplicableText,
       );
 
       if (normalizedClass === "semantic" && !vector) {
@@ -701,6 +708,7 @@ export class MemoryStorageV2 {
         reason: reasonText, tags: tagList, importance: importanceValue, confidence: confidenceValue,
         pinned: Boolean(pinned), status: "active", supersedesId: previousId, supersededById: null,
         source: source ?? null, memoryClass: normalizedClass, evidence: evidence ?? null,
+        notApplicableWhen: notApplicableText,
         accessCount: 0, lastAccessedAt: null, createdAt: nowMs, updatedAt: nowMs,
         expiresAt: expires, validFrom: nowMs, validTo: null, hasVector: Boolean(vector),
       };
@@ -714,6 +722,89 @@ export class MemoryStorageV2 {
     if (vector) this.memoryVectors.upsertBatch([{ id: newId, vector }]);
 
     return { ...this.getMemoryById(newId), supersededIds: previous.map((row) => row.id) };
+  }
+
+  /**
+   * 写入侧高重合自动归并强化（吸收灵枢 forgetting.py MERGE 闸设计）：
+   * 不同 key 但同 scope + 同 kind 且内容高度重合时，不新增冗余行，而是原子强化既有条目（累加访问、合并标签、补全证据与不适用条件）并记入 memory_audit。
+   */
+  reinforceMemory(id, {
+    incomingKey = "",
+    similarity = 1,
+    tags = [],
+    importance,
+    confidence,
+    pinned = false,
+    evidence = null,
+    notApplicableWhen = null,
+    now = Date.now(),
+  } = {}) {
+    this._assertOpen();
+    const targetId = String(id ?? "");
+    if (!targetId) throw new TypeError("id is required");
+    const nowMs = finiteNumber(now, Date.now());
+    const updated = this._transaction(() => {
+      const row = this.db.prepare("SELECT * FROM memories WHERE id = ? AND status = 'active'").get(targetId);
+      if (!row) return false;
+      const existing = memoryRow(row);
+      const mergedTags = [...new Set([
+        ...existing.tags,
+        ...(Array.isArray(tags) ? tags.filter((t) => typeof t === "string") : []),
+      ])];
+      const nextImportance = Number.isFinite(Number(importance))
+        ? Math.max(existing.importance, Number(importance))
+        : existing.importance;
+      const nextConfidence = Number.isFinite(Number(confidence))
+        ? Math.max(existing.confidence, Number(confidence))
+        : existing.confidence;
+      const nextPinned = existing.pinned || Boolean(pinned);
+      const nextEvidenceJson = row.evidence_json ?? (evidence == null ? null : jsonText(evidence, null));
+      const cleanNa = notApplicableWhen == null || String(notApplicableWhen).trim() === ""
+        ? null
+        : String(notApplicableWhen).trim();
+      const nextNotApplicable = row.not_applicable_when ?? cleanNa;
+
+      this.db.prepare(`
+        UPDATE memories
+        SET tags_json = ?, importance = ?, confidence = ?, pinned = ?,
+            evidence_json = ?, not_applicable_when = ?,
+            access_count = access_count + 1, last_accessed_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'active'
+      `).run(
+        jsonText(mergedTags, []),
+        nextImportance,
+        nextConfidence,
+        nextPinned ? 1 : 0,
+        nextEvidenceJson,
+        nextNotApplicable,
+        nowMs,
+        nowMs,
+        targetId,
+      );
+      this._deleteFts([targetId], "memories_fts");
+      this._insertMemoryFts({
+        id: targetId,
+        scope: existing.scope,
+        key: existing.key,
+        tags: mergedTags,
+        value: existing.value,
+        reason: existing.reason,
+        notApplicableWhen: nextNotApplicable,
+      });
+      this.db.prepare(
+        "INSERT INTO memory_audit(memory_id,scope,key,action,detail_json,at) VALUES(?,?,?,?,?,?)",
+      ).run(
+        targetId,
+        existing.scope,
+        existing.key,
+        "merge_dedupe",
+        jsonText({ incomingKey: String(incomingKey || ""), similarity: +Number(similarity || 0).toFixed(4) }, null),
+        nowMs,
+      );
+      return true;
+    });
+    if (!updated) return null;
+    return this.getMemoryById(targetId);
   }
 
   /** 取当前 active 记忆；touch 会原子累加访问计数，includeHistory 沿取代链回溯。 */
@@ -1090,7 +1181,7 @@ export class MemoryStorageV2 {
         const tags = Array.isArray(row.tags) ? row.tags.filter((tag) => typeof tag === "string") : [];
         const reason = String(row.reason ?? "");
         const kind = String(row.kind ?? "fact");
-        const memoryClass = kind === "convention" || kind === "procedural" ? "semantic" : "fact";
+        const memoryClass = kind === "convention" || kind === "procedural" || kind === "pitfall" ? "semantic" : "fact";
         const sourceJson = row.source == null ? null : jsonText(row.source, null);
         this.db.prepare(`
           INSERT OR IGNORE INTO memories(

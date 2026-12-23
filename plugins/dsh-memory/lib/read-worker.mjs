@@ -310,6 +310,19 @@ parentPort.on("message", async (message) => {
       value = storage.listPendingSemanticEmbeddings({ limit: message.limit });
     } else if (message.action === "context") {
       value = assembleWorkingMemory(storage, message.options || {});
+    } else if (message.action === "exportRows") {
+      const opts = message.options || {};
+      const baseRows = storage.listMemories({
+        scope: opts.scope,
+        status: opts.includeArchived ? null : "active",
+        includeExpired: Boolean(opts.includeArchived),
+        limit: opts.limit || 500,
+      });
+      value = baseRows.map((row) => {
+        if (opts.includeHistory === false || !row.supersedesId) return decorateMemory(row);
+        const full = storage.getMemoryById(row.id, { touch: false, includeHistory: true });
+        return decorateMemory(full || row);
+      });
     } else {
       throw new Error("Unknown memory read operation");
     }

@@ -48,6 +48,7 @@ html[data-dsh-memory-active] [data-dsh-memory-view]{display:flex}
 .dmem-chip[data-k="pinned"]{background:#1e3a8a;color:#93c5fd}
 .dmem-chip[data-k="semantic"]{background:#1b4d3a;color:#4ade80}
 .dmem-chip[data-k="fact"]{background:#3f2e18;color:#fcd34d}
+.dmem-chip[data-k="pitfall"]{background:#5c1d24;color:#fca5a5}
 .dmem-detail{flex:1;overflow:auto;padding:12px 16px 24px}
 .dmem-empty{text-align:center;color:var(--dsw-alias-fg-muted,#9aa0aa);padding:48px 12px;font-size:12.5px}
 .dmem-sec{margin-top:12px}
@@ -202,6 +203,14 @@ html[data-dsh-memory-active] [data-dsh-memory-view]{display:flex}
       }
       toolbar.appendChild(statusSelect)
 
+      const kindSelect = el('select', 'dmem-select')
+      for (const [val, label] of [['', '全部类型'], ['pitfall', '⛔ 避坑 (pitfall)'], ['convention', '约定 (convention)'], ['decision', '决策 (decision)'], ['procedural', '流程 (procedural)'], ['fact', '事实 (fact)'], ['debug', '调试 (debug)']]) {
+        const opt = el('option', '', label)
+        opt.value = val
+        kindSelect.appendChild(opt)
+      }
+      toolbar.appendChild(kindSelect)
+
       const searchInput = el('input', 'dmem-input')
       searchInput.placeholder = '混合检索（记忆 + 工作区）…'
       toolbar.appendChild(searchInput)
@@ -212,6 +221,8 @@ html[data-dsh-memory-active] [data-dsh-memory-view]{display:flex}
       toolbar.appendChild(listBtn)
       const consolidateBtn = el('button', 'dmem-btn', '整合预览')
       toolbar.appendChild(consolidateBtn)
+      const exportBtn = el('button', 'dmem-btn', '导出 MD')
+      toolbar.appendChild(exportBtn)
       const closeBtn = el('button', 'dmem-btn dmem-close', '×')
       toolbar.appendChild(closeBtn)
       view.appendChild(toolbar)
@@ -263,6 +274,13 @@ html[data-dsh-memory-active] [data-dsh-memory-view]{display:flex}
         contentSec.appendChild(el('div', 'dmem-sec-title', '完整正文（未截断）'))
         contentSec.appendChild(el('pre', 'dmem-pre', String(full.sourceType === 'workspace' ? (full.text ?? '') : (full.value ?? ''))))
         detailEl.appendChild(contentSec)
+
+        if (full.notApplicableWhen) {
+          const naSec = el('div', 'dmem-sec')
+          naSec.appendChild(el('div', 'dmem-sec-title', '不适用边界条件 (notApplicableWhen)'))
+          naSec.appendChild(el('pre', 'dmem-pre', String(full.notApplicableWhen)))
+          detailEl.appendChild(naSec)
+        }
 
         if (full.evidence) {
           const evSec = el('div', 'dmem-sec')
@@ -335,7 +353,9 @@ html[data-dsh-memory-active] [data-dsh-memory-view]{display:flex}
             const clsChip = el('span', 'dmem-chip', item.memoryClass || 'fact')
             clsChip.dataset.k = item.memoryClass || 'fact'
             badges.appendChild(clsChip)
-            badges.appendChild(el('span', 'dmem-chip', item.kind || 'fact'))
+            const kindChip = el('span', 'dmem-chip', item.kind === 'pitfall' ? '⛔ pitfall' : (item.kind || 'fact'))
+            if (item.kind === 'pitfall') kindChip.dataset.k = 'pitfall'
+            badges.appendChild(kindChip)
             if (item.pinned) {
               const pin = el('span', 'dmem-chip', 'pinned')
               pin.dataset.k = 'pinned'
@@ -367,6 +387,7 @@ html[data-dsh-memory-active] [data-dsh-memory-view]{display:flex}
         await refreshStats()
         const params = new URLSearchParams()
         if (scopeInput.value.trim()) params.set('scope', scopeInput.value.trim())
+        if (kindSelect.value) params.set('kind', kindSelect.value)
         params.set('status', statusSelect.value || 'active')
         params.set('limit', '100')
         try {
@@ -403,6 +424,29 @@ html[data-dsh-memory-active] [data-dsh-memory-view]{display:flex}
       searchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') void runSearch() })
       listBtn.addEventListener('click', () => { showBanner(''); void loadList() })
       statusSelect.addEventListener('change', () => void loadList())
+      kindSelect.addEventListener('change', () => void loadList())
+      exportBtn.addEventListener('click', async () => {
+        try {
+          const res = await apiPost('/export', {
+            scope: scopeInput.value.trim() || undefined,
+            includeArchived: statusSelect.value === 'all' || statusSelect.value === 'archived',
+            includeHistory: true,
+            writeFile: true,
+          })
+          showBanner('已导出 ' + res.count + ' 条记忆到：' + res.filePath)
+          if (res.markdown && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+            const blob = new Blob([res.markdown], { type: 'text/markdown;charset=utf-8' })
+            const url = URL.createObjectURL(blob)
+            const a = document.createElement('a')
+            a.href = url
+            a.download = 'dsh-memories-' + (res.scope || 'all') + '.md'
+            a.click()
+            setTimeout(() => URL.revokeObjectURL(url), 1500)
+          }
+        } catch (err) {
+          showBanner('导出失败：' + (err instanceof Error ? err.message : String(err)))
+        }
+      })
       consolidateBtn.addEventListener('click', async () => {
         try {
           const preview = await apiPost('/consolidate', { scope: scopeInput.value.trim() || undefined, dryRun: true })

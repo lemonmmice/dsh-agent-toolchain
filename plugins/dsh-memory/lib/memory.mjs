@@ -17,7 +17,9 @@ import { createHash } from "node:crypto";
 import { splitIntoChunks, CHUNKER_VERSION, detectLanguage } from "./chunker.mjs";
 import { MemoryStorageV2 } from "./storage-v2.mjs";
 import { EmbedProvider } from "./embed-provider.mjs";
-import { findSensitive } from "./sensitive.mjs";
+import { findSensitive, redactSensitive } from "./sensitive.mjs";
+import { stripLoneSurrogates, truncateSafe } from "./prompt-safety.mjs";
+import { anchorRelativeDates } from "./reldate.mjs";
 import {
   rrfFuse,
   cognitiveActivation,
@@ -38,12 +40,13 @@ const SKIP = new Set([".git", "node_modules", "bin", "obj", ".vs", "dist", ".ven
 const CHUNK_MAX_CHARS = 800;
 const CHUNK_OVERLAP = 100;
 
-/** 认知记忆的 5 种类型。 */
-export const MEMORY_KINDS = Object.freeze(["fact", "convention", "decision", "debug", "procedural"]);
-/** 各类型的 importance 先验：约定/决策/流程比普通事实更值得保留。 */
+/** 认知记忆的 6 种类型（新增 pitfall：已证伪方案 / 永久避坑负记忆）。 */
+export const MEMORY_KINDS = Object.freeze(["fact", "convention", "decision", "debug", "procedural", "pitfall"]);
+/** 各类型的 importance 先验：约定/避坑/决策/流程比普通事实更值得长期保留。 */
 const DEFAULT_IMPORTANCE = Object.freeze({
   fact: 0.5,
   convention: 0.85,
+  pitfall: 0.85,
   decision: 0.8,
   procedural: 0.75,
   debug: 0.4,
@@ -131,7 +134,7 @@ function normalizeTags(raw) {
 }
 
 function normalizeByKind(byKind) {
-  const out = { fact: 0, convention: 0, decision: 0, debug: 0, procedural: 0 };
+  const out = { fact: 0, convention: 0, decision: 0, debug: 0, procedural: 0, pitfall: 0 };
   for (const [kind, count] of Object.entries(byKind || {})) {
     out[kind] = Number(count) || 0;
   }
@@ -213,13 +216,61 @@ export function detectMemoryConflicts(storage, {
     found.push({
       id,
       key: memory.key,
-      value: String(memory.value ?? "").slice(0, 500),
+      value: truncateSafe(redactSensitive(String(memory.value ?? "")), 500),
       kind: memory.kind,
       similarity: +similarity.toFixed(4),
     });
   }
   found.sort((a, b) => b.similarity - a.similarity || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   return found.slice(0, 3);
+}
+
+/**
+ * 写入侧高重合归并目标探测（吸收灵枢 forgetting.py MERGE 闸）：
+ * 仅当启用 dedupe 且当前 (scope, key) 尚无 active 同名记录时，检查同 scope + 同 kind 下是否存在
+ * 词法相似度 >= threshold（默认 0.92）的活跃记忆；命中则返回最优既有条目以执行原子强化归并。
+ */
+export function findDedupeTarget(storage, {
+  scope = "global",
+  key,
+  kind = "fact",
+  valueText = "",
+  threshold = 0.92,
+  now = Date.now(),
+} = {}) {
+  if (!storage || typeof storage.listMemories !== "function") return null;
+  const currentKey = String(key ?? "");
+  if (typeof storage.getActiveMemory === "function") {
+    const sameKey = storage.getActiveMemory(currentKey, scope, { touch: false, includeHistory: false, now });
+    if (sameKey) return null; // 同 key 走正常取代链（supersede），保留版本历史
+  }
+  const normalizedTarget = String(valueText ?? "").replace(/\s+/g, " ").trim();
+  if (!normalizedTarget) return null;
+  const minSim = Number.isFinite(Number(threshold)) ? Math.min(1, Math.max(0.5, Number(threshold))) : 0.92;
+  const rows = storage.listMemories({
+    scope,
+    kind,
+    status: "active",
+    includeExpired: false,
+    limit: 200,
+    now,
+  });
+  let best = null;
+  let bestSim = -1;
+  for (const row of rows) {
+    if (!row || row.key === currentKey) continue;
+    const candidateNorm = String(row.value ?? "").replace(/\s+/g, " ").trim();
+    const sim = candidateNorm === normalizedTarget ? 1.0 : lexicalSimilarity(normalizedTarget, candidateNorm);
+    if (sim < minSim) continue;
+    if (
+      sim > bestSim + 1e-9
+      || (Math.abs(sim - bestSim) <= 1e-9 && best && ((row.pinned ? 1 : 0) > (best.pinned ? 1 : 0) || (row.importance || 0) > (best.importance || 0)))
+    ) {
+      best = row;
+      bestSim = sim;
+    }
+  }
+  return best ? { memory: best, similarity: +bestSim.toFixed(4) } : null;
 }
 
 /**
@@ -271,7 +322,7 @@ export function assembleWorkingMemory(storage, {
 
   const scopePriority = (memory) => (memory.scope === currentScope ? 0 : 1);
   const tier1 = [...memories.values()]
-    .filter((memory) => memory.pinned || memory.kind === "convention" || memory.kind === "procedural")
+    .filter((memory) => memory.pinned || memory.kind === "convention" || memory.kind === "procedural" || memory.kind === "pitfall")
     .sort((a, b) => (
       scopePriority(a) - scopePriority(b)
       || (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
@@ -347,23 +398,35 @@ export function assembleWorkingMemory(storage, {
   let usedTokens = estimateTokens(text);
   const items = [];
   const tierMeta = [
-    { tier: 1, label: "pinned / convention / procedural", count: 0, tokens: 0 },
+    { tier: 1, label: "pinned / convention / pitfall / procedural", count: 0, tokens: 0 },
     { tier: 2, label: "query relevance", count: 0, tokens: 0 },
     { tier: 3, label: "cognitive activation", count: 0, tokens: 0 },
   ];
+  const normalizedQueryForCond = queryText.replace(/\s+/g, " ").trim().toLowerCase();
   let omittedCount = 0;
 
   const append = (memory, tier) => {
     used.add(memory.id);
     const activation = activationOf.get(memory.id);
+    const safeValue = stripLoneSurrogates(redactSensitive(String(memory.value ?? "")));
+    const safeEvidence = typeof memory.evidence === "string"
+      ? stripLoneSurrogates(redactSensitive(memory.evidence))
+      : memory.evidence;
+    const safeNotApplicable = typeof memory.notApplicableWhen === "string" && memory.notApplicableWhen.trim()
+      ? stripLoneSurrogates(redactSensitive(memory.notApplicableWhen.trim()))
+      : null;
+    const condNorm = safeNotApplicable ? safeNotApplicable.replace(/\s+/g, " ").trim().toLowerCase() : "";
+    const excludedByQuery = Boolean(condNorm.length >= 4 && normalizedQueryForCond && normalizedQueryForCond.includes(condNorm));
     const item = {
       id: memory.id,
       scope: memory.scope,
       key: memory.key,
-      value: memory.value,
+      value: safeValue,
       kind: memory.kind,
       memoryClass: memory.memoryClass,
-      evidence: memory.evidence,
+      evidence: safeEvidence,
+      ...(safeNotApplicable ? { notApplicableWhen: safeNotApplicable } : {}),
+      ...(excludedByQuery ? { conditionMatchedInQuery: true } : {}),
       pinned: memory.pinned === true,
       importance: memory.importance,
       confidence: memory.confidence,
@@ -376,14 +439,18 @@ export function assembleWorkingMemory(storage, {
     // 时序演化标注（吸收 billion-context LongMemEval KU 优势）：近期发生覆盖时显式标注旧结论已被取代，防止模型回退老方案。
     const prior = memory.supersedesId ? supersededMap.get(memory.supersedesId) : null;
     if (prior) {
-      item.supersededValue = String(prior.value ?? "").slice(0, 120);
+      item.supersededValue = truncateSafe(redactSensitive(String(prior.value ?? "")), 120);
     }
-    const compact = String(memory.value ?? "").replace(/\s+/g, " ").trim();
-    const evidence = typeof item.evidence === "string" ? item.evidence : "";
-    const priorSnippet = prior ? String(prior.value ?? "").replace(/\s+/g, " ").trim().slice(0, 60) : "";
-    const line = `- [${item.memoryClass || "fact"}] (${item.kind}) ${item.key}: ${compact.slice(0, 300)}`
-      + (evidence ? ` 证据：${evidence.replace(/\s+/g, " ").slice(0, 100)}` : "")
-      + (priorSnippet && priorSnippet !== compact.slice(0, 60) ? ` （已取代旧版：${priorSnippet}${String(prior.value ?? "").length > 60 ? "…" : ""}）` : "");
+    const compact = safeValue.replace(/\s+/g, " ").trim();
+    const evidence = typeof safeEvidence === "string" ? safeEvidence : "";
+    const priorSnippet = prior
+      ? truncateSafe(redactSensitive(String(prior.value ?? "").replace(/\s+/g, " ").trim()), 60)
+      : "";
+    const kindBadge = item.kind === "pitfall" ? "⛔ pitfall/避坑" : item.kind;
+    const line = `- [${item.memoryClass || "fact"}] (${kindBadge}) ${item.key}: ${truncateSafe(compact, 300)}`
+      + (safeNotApplicable ? ` [不适用条件：${truncateSafe(safeNotApplicable.replace(/\s+/g, " "), 100)}${excludedByQuery ? " ⚠当前查询命中此排除条件" : ""}]` : "")
+      + (evidence ? ` 证据：${truncateSafe(evidence.replace(/\s+/g, " "), 100)}` : "")
+      + (priorSnippet && priorSnippet !== truncateSafe(compact, 60) ? ` （已取代旧版：${priorSnippet}${String(prior.value ?? "").length > 60 ? "…" : ""}）` : "");
     const cost = estimateTokens(line);
     if (usedTokens + cost > budget) {
       omittedCount++;
@@ -1034,25 +1101,36 @@ export class DshMemory {
     };
   }
 
-  /** 截断长片段、保留原始长度，并把最终分同步进 scoreBreakdown。 */
+  /** 读侧兜底脱敏 + 代理对安全截断长片段、保留原始长度，并把最终分同步进 scoreBreakdown。 */
   _finalizeHit(hit) {
     const meta = { ...(hit?.meta || {}) };
-    const rawText = typeof meta.text === "string" ? meta.text : "";
+    const rawText = stripLoneSurrogates(redactSensitive(typeof meta.text === "string" ? meta.text : ""));
     const textLength = Number.isFinite(Number(meta.textLength)) ? Number(meta.textLength) : rawText.length;
     if (rawText.length > 800) {
-      meta.text = rawText.slice(0, 800) + (hit?.sourceType === "memory"
+      meta.text = truncateSafe(rawText, 800) + (hit?.sourceType === "memory"
         ? "…（记忆内容已截断）"
         : "…（片段已截断，需要全文请直接读该文件）");
       meta.truncated = true;
     } else {
+      meta.text = rawText;
       meta.truncated = false;
     }
     meta.textLength = textLength;
+    let safeMemory = hit?.memory;
+    if (safeMemory && typeof safeMemory === "object") {
+      safeMemory = {
+        ...safeMemory,
+        value: stripLoneSurrogates(redactSensitive(String(safeMemory.value ?? ""))),
+        ...(typeof safeMemory.evidence === "string" ? { evidence: stripLoneSurrogates(redactSensitive(safeMemory.evidence)) } : {}),
+        ...(typeof safeMemory.notApplicableWhen === "string" ? { notApplicableWhen: stripLoneSurrogates(redactSensitive(safeMemory.notApplicableWhen)) } : {}),
+      };
+    }
     const score = Number.isFinite(Number(hit?.score))
       ? Math.round(Number(hit.score) * 10000) / 10000
       : hit?.score;
     return {
       ...hit,
+      ...(safeMemory ? { memory: safeMemory } : {}),
       score,
       meta,
       scoreBreakdown: { ...(hit?.scoreBreakdown || {}), final: score },
@@ -1114,6 +1192,7 @@ export class DshMemory {
     memoryClass,
     reason = "",
     evidence = "",
+    notApplicableWhen = "",
     ttlDays,
     source,
     importance,
@@ -1121,13 +1200,17 @@ export class DshMemory {
     tags,
     pinned = false,
     supersedes,
+    dedupe,
+    dedupeThreshold,
+    anchorDates = true,
+    now: explicitNow,
   } = {}) {
     const normalizedKind = String(kind || "fact");
     if (!MEMORY_KINDS.includes(normalizedKind)) {
       throw new Error("kind must be one of " + MEMORY_KINDS.join(", "));
     }
     const normalizedClass = memoryClass === undefined
-      ? (normalizedKind === "convention" || normalizedKind === "procedural" ? "semantic" : "fact")
+      ? (normalizedKind === "convention" || normalizedKind === "procedural" || normalizedKind === "pitfall" ? "semantic" : "fact")
       : String(memoryClass);
     if (normalizedClass !== "fact" && normalizedClass !== "semantic") {
       throw new Error("memoryClass must be fact or semantic");
@@ -1140,11 +1223,15 @@ export class DshMemory {
     if ([...evidenceText].length > 1000) {
       throw new Error("evidence must be a string of at most 1000 characters");
     }
+    const notApplicableText = notApplicableWhen == null ? "" : String(notApplicableWhen).trim();
+    if ([...notApplicableText].length > 300) {
+      throw new Error("notApplicableWhen must be a string of at most 300 characters");
+    }
     if (ttlDays !== undefined && (typeof ttlDays !== "number" || !Number.isFinite(ttlDays) || ttlDays < 0)) {
       throw new Error("ttlDays must be a non-negative, finite expiry interval");
     }
     const days = ttlDays === undefined ? (normalizedKind === "debug" ? 14 : 0) : ttlDays;
-    const now = Date.now();
+    const now = Number.isFinite(Number(explicitNow)) ? Number(explicitNow) : Date.now();
     const expiresAtMs = days === 0 ? null : now + days * 86400000;
     if (expiresAtMs !== null && expiresAtMs > 8640000000000000) {
       throw new Error("ttlDays must be a non-negative, finite expiry interval");
@@ -1167,17 +1254,30 @@ export class DshMemory {
     } catch {
       scannedValue = String(value ?? "");
     }
-    const hits = [...findSensitive(scannedValue), ...findSensitive(reasonText), ...findSensitive(evidenceText)];
+    const hits = [
+      ...findSensitive(scannedValue),
+      ...findSensitive(reasonText),
+      ...findSensitive(evidenceText),
+      ...findSensitive(notApplicableText),
+    ];
     if (hits.length) {
       const names = [...new Set(hits.map((hit) => hit.name))].join(", ");
       throw new Error("value/reason contains sensitive content (" + names + ") — rewrite without tokens/keys and retry");
     }
 
+    const dedupeEnabled = dedupe !== undefined
+      ? Boolean(dedupe)
+      : envOr("DSH_MEMORY_AUTO_DEDUPE") === "1";
+    const resolvedDedupeThreshold = Number.isFinite(Number(dedupeThreshold))
+      ? Math.min(1, Math.max(0.5, Number(dedupeThreshold)))
+      : 0.92;
+
     return {
       kind: normalizedKind,
       memoryClass: normalizedClass,
-      reason: reasonText,
-      evidence: evidenceText || null,
+      reason: stripLoneSurrogates(reasonText),
+      evidence: evidenceText ? stripLoneSurrogates(evidenceText) : null,
+      notApplicableWhen: notApplicableText ? stripLoneSurrogates(notApplicableText) : null,
       tags: normalizeTags(tags),
       importance: importanceValue,
       confidence: confidenceValue,
@@ -1187,12 +1287,60 @@ export class DshMemory {
       expiresAt: isoOrNull(expiresAtMs),
       expiresAtMs,
       ttlDays: days,
+      dedupe: dedupeEnabled,
+      dedupeThreshold: resolvedDedupeThreshold,
+      anchorDates: anchorDates !== false,
+      nowMs: now,
     };
+  }
+
+  _prepareValueText(value, metadata) {
+    if (typeof value === "string") {
+      const clean = stripLoneSurrogates(value);
+      return metadata?.anchorDates === false
+        ? clean
+        : anchorRelativeDates(clean, { now: metadata?.nowMs ?? Date.now(), enabled: true });
+    }
+    return stripLoneSurrogates(memoryValueText(value));
   }
 
   /** 同步保存：没有远端向量，冲突检测只靠 BM25 + 词法（仍然可用）。 */
   _saveNow(key, value, scope, metadata, denseVector) {
-    const valueText = memoryValueText(value);
+    const valueText = this._prepareValueText(value, metadata);
+    if (metadata.dedupe) {
+      const target = findDedupeTarget(this.storage, {
+        scope,
+        key,
+        kind: metadata.kind,
+        valueText,
+        threshold: metadata.dedupeThreshold,
+        now: metadata.nowMs,
+      });
+      if (target) {
+        const reinforced = this.storage.reinforceMemory(target.memory.id, {
+          incomingKey: key,
+          similarity: target.similarity,
+          tags: metadata.tags,
+          importance: metadata.importance,
+          confidence: metadata.confidence,
+          pinned: metadata.pinned,
+          evidence: metadata.evidence,
+          notApplicableWhen: metadata.notApplicableWhen,
+          now: metadata.nowMs,
+        });
+        if (reinforced) {
+          return {
+            ...decorateMemory(reinforced),
+            deduped: true,
+            mergedIntoId: reinforced.id,
+            mergedIntoKey: reinforced.key,
+            mergeSimilarity: target.similarity,
+            potentialConflicts: [],
+            supersededIds: [],
+          };
+        }
+      }
+    }
     const conflicts = detectMemoryConflicts(this.storage, {
       scope,
       key,
@@ -1208,6 +1356,7 @@ export class DshMemory {
       memoryClass: metadata.memoryClass,
       reason: metadata.reason,
       evidence: metadata.evidence,
+      notApplicableWhen: metadata.notApplicableWhen,
       tags: metadata.tags,
       importance: metadata.importance,
       confidence: metadata.confidence,
@@ -1216,9 +1365,11 @@ export class DshMemory {
       source: metadata.source,
       supersedesId: metadata.supersedesId,
       denseVector,
+      now: metadata.nowMs,
     });
     return {
       ...decorateMemory(saved),
+      deduped: false,
       potentialConflicts: conflicts,
       supersededIds: Array.isArray(saved.supersededIds) ? saved.supersededIds : [],
     };
@@ -1234,10 +1385,11 @@ export class DshMemory {
   async rememberAsync(key, value, scope = "global", options = {}) {
     if ([key, scope, ...normalizeTags(options.tags)].some(text => findSensitive(text).length)) throw new Error("Sensitive memory metadata");
     const metadata = this.rememberMetadata(value, options);
+    const preparedValue = this._prepareValueText(value, metadata);
     return (await this.writeService().call({
       action: "save",
       key,
-      value: memoryValueText(value),
+      value: preparedValue,
       scope,
       metadata,
       denseVector: null,
@@ -1320,22 +1472,23 @@ export class DshMemory {
         record.headingPath ? `- section: ${record.headingPath}` : null,
         record.rootDir ? `- root: ${record.rootDir}` : null,
         "",
-        String(record.text ?? ""),
+        stripLoneSurrogates(redactSensitive(String(record.text ?? ""))),
       ].filter((line) => line !== null).join("\n");
     } else {
       content = [
         `# Memory: ${record.scope || "global"}/${record.key || record.id}`,
         `- id: ${record.id}`,
         `- kind: ${record.kind || "fact"} (${record.memoryClass || "fact"})`,
-        record.reason ? `- reason: ${record.reason}` : null,
-        record.evidence ? `- evidence: ${typeof record.evidence === "string" ? record.evidence : JSON.stringify(record.evidence)}` : null,
+        record.reason ? `- reason: ${stripLoneSurrogates(redactSensitive(String(record.reason)))}` : null,
+        record.notApplicableWhen ? `- notApplicableWhen: ${stripLoneSurrogates(redactSensitive(String(record.notApplicableWhen)))}` : null,
+        record.evidence ? `- evidence: ${stripLoneSurrogates(redactSensitive(typeof record.evidence === "string" ? record.evidence : JSON.stringify(record.evidence)))}` : null,
         record.expiresAt ? `- expiresAt: ${record.expiresAt}` : null,
         "",
-        String(record.value ?? ""),
+        stripLoneSurrogates(redactSensitive(String(record.value ?? ""))),
       ].filter((line) => line !== null).join("\n");
       if (Array.isArray(record.history) && record.history.length) {
         content += "\n\n## Supersede History\n" + record.history.map((h) =>
-          `- [${h.updatedAt ? new Date(Number(h.updatedAt)).toISOString() : "?"}] ${String(h.value ?? "")}`
+          `- [${h.updatedAt ? new Date(Number(h.updatedAt)).toISOString() : "?"}] ${stripLoneSurrogates(redactSensitive(String(h.value ?? "")))}`
         ).join("\n");
       }
     }
@@ -1455,6 +1608,149 @@ export class DshMemory {
       pruneExpiredDays: opts.pruneExpiredDays,
       duplicateThreshold: opts.duplicateThreshold,
     })).value;
+  }
+
+  /**
+   * 导出人类可读的 Markdown 记忆原件（吸收灵枢 1.0「SQLite 索引 + Markdown 可审阅原件」双轨优势）：
+   * 支持按 scope 导出活跃或含归档/取代历史链的完整手册，输出前统一做读侧脱敏与孤立代理清洗。
+   */
+  _renderExportMarkdown(rows, { scope = null, includeArchived = false } = {}) {
+    const generatedAt = new Date().toISOString();
+    const kindOrder = ["pitfall", "convention", "decision", "procedural", "fact", "debug"];
+    const kindRank = (k) => {
+      const idx = kindOrder.indexOf(String(k || "fact"));
+      return idx >= 0 ? idx : 99;
+    };
+    const sorted = [...rows].sort((a, b) => (
+      String(a.scope || "global").localeCompare(String(b.scope || "global"))
+      || kindRank(a.kind) - kindRank(b.kind)
+      || (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
+      || (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0)
+    ));
+
+    const lines = [
+      `# dsh-memory 长期记忆导出手册`,
+      ``,
+      `- **project**: \`${stripLoneSurrogates(String(this.project || "default"))}\``,
+      `- **scope**: \`${stripLoneSurrogates(String(scope || "all"))}\``,
+      `- **includeArchived**: \`${Boolean(includeArchived)}\``,
+      `- **count**: ${sorted.length}`,
+      `- **generatedAt**: ${generatedAt}`,
+      ``,
+    ];
+
+    if (sorted.length === 0) {
+      lines.push(`_当前过滤条件下暂无记忆记录。_`, ``);
+      return lines.join("\n");
+    }
+
+    let currentScope = null;
+    for (const row of sorted) {
+      const rowScope = String(row.scope || "global");
+      if (rowScope !== currentScope) {
+        currentScope = rowScope;
+        lines.push(`## Scope: \`${stripLoneSurrogates(currentScope)}\``, ``);
+      }
+      const badge = row.kind === "pitfall" ? "⛔ pitfall (避坑/已证伪)" : String(row.kind || "fact");
+      const pinTag = row.pinned ? " · 📌 pinned" : "";
+      const statusTag = row.status && row.status !== "active" ? ` · [${row.status}]` : "";
+      lines.push(`### [${badge}] ${stripLoneSurrogates(String(row.key || row.id))}${pinTag}${statusTag}`);
+      lines.push(`- **id**: \`${row.id}\` | **class**: \`${row.memoryClass || "fact"}\` | **importance**: ${row.importance} | **confidence**: ${row.confidence}`);
+      lines.push(`- **updatedAt**: ${row.updatedAt ? new Date(Number(row.updatedAt)).toISOString() : "unknown"}${row.expiresAt ? " | **expiresAt**: " + row.expiresAt : ""}`);
+      if (Array.isArray(row.tags) && row.tags.length) {
+        lines.push(`- **tags**: ${row.tags.map((t) => "`" + stripLoneSurrogates(t) + "`").join(", ")}`);
+      }
+      if (row.reason) {
+        lines.push(`- **reason**: ${stripLoneSurrogates(redactSensitive(String(row.reason)))}`);
+      }
+      if (row.notApplicableWhen) {
+        lines.push(`- **不适用条件 (notApplicableWhen)**: ${stripLoneSurrogates(redactSensitive(String(row.notApplicableWhen)))}`);
+      }
+      if (row.evidence) {
+        const ev = typeof row.evidence === "string" ? row.evidence : JSON.stringify(row.evidence);
+        lines.push(`- **evidence**: ${stripLoneSurrogates(redactSensitive(ev))}`);
+      }
+      lines.push(``, stripLoneSurrogates(redactSensitive(String(row.value ?? ""))), ``);
+      if (Array.isArray(row.history) && row.history.length > 0) {
+        lines.push(`#### 取代历史链 (${row.history.length})`);
+        for (const h of row.history) {
+          const ts = h.updatedAt ? new Date(Number(h.updatedAt)).toISOString() : "?";
+          lines.push(`- **[${ts}] (${h.status || "superseded"})**: ${stripLoneSurrogates(redactSensitive(String(h.value ?? "").replace(/\s+/g, " ").trim()))}`);
+        }
+        lines.push(``);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  _writeExportFile(markdown, { scope = null, outPath = null } = {}) {
+    const safeScope = String(scope || "all").replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 48) || "all";
+    const targetPath = outPath
+      ? path.resolve(String(outPath))
+      : path.join(this.dataDir, "exports", `memories-${safeScope}.md`);
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, markdown, "utf8");
+    return {
+      filePath: targetPath,
+      writtenBytes: Buffer.byteLength(markdown, "utf8"),
+    };
+  }
+
+  exportMarkdown({
+    scope = undefined,
+    includeArchived = false,
+    includeHistory = true,
+    writeFile = true,
+    outPath = null,
+    limit = 500,
+  } = {}) {
+    const baseRows = this.storage.listMemories({
+      scope: scope || undefined,
+      status: includeArchived ? null : "active",
+      includeExpired: includeArchived,
+      limit,
+    });
+    const enriched = baseRows.map((row) => {
+      if (!includeHistory || !row.supersedesId) return decorateMemory(row);
+      const full = this.storage.getMemoryById(row.id, { touch: false, includeHistory: true });
+      return decorateMemory(full || row);
+    });
+    const markdown = this._renderExportMarkdown(enriched, { scope: scope || null, includeArchived });
+    const fileMeta = writeFile === false ? { filePath: null, writtenBytes: 0 } : this._writeExportFile(markdown, { scope, outPath });
+    return {
+      scope: scope || "all",
+      count: enriched.length,
+      ...fileMeta,
+      markdown,
+    };
+  }
+
+  async exportMarkdownAsync(opts = {}) {
+    const {
+      scope = undefined,
+      includeArchived = false,
+      includeHistory = true,
+      writeFile = true,
+      outPath = null,
+      limit = 500,
+    } = opts;
+    const rows = (await this.readService().call({
+      action: "exportRows",
+      options: {
+        scope: scope || undefined,
+        includeArchived: Boolean(includeArchived),
+        includeHistory: includeHistory !== false,
+        limit,
+      },
+    })).value;
+    const markdown = this._renderExportMarkdown(rows, { scope: scope || null, includeArchived });
+    const fileMeta = writeFile === false ? { filePath: null, writtenBytes: 0 } : this._writeExportFile(markdown, { scope, outPath });
+    return {
+      scope: scope || "all",
+      count: rows.length,
+      ...fileMeta,
+      markdown,
+    };
   }
 
   forget(key, scope = "global", { hard = false } = {}) {

@@ -26,6 +26,13 @@ import { basename, resolve } from 'node:path'
 import { DshMemory } from './lib/memory.mjs'
 import { envOr } from '../../lib/env-fallback.mjs'
 import { cognitiveActivation } from './lib/ranker.mjs'
+import { redactSensitive } from './lib/sensitive.mjs'
+import {
+  neutralizeUntrustedBoundary,
+  renderBootstrapMemoryBlock,
+  stripLoneSurrogates,
+  truncateSafe,
+} from './lib/prompt-safety.mjs'
 import { buildProducer } from '../../lib/failure-provenance.mjs'
 // W1：描述/参数结构收进单一真源 lib/tool-registry.mjs（名字仍字面量留在各 defineTool 的 name）。
 import { dshParameters, dshDescription } from '../../lib/tool-registry.mjs'
@@ -56,8 +63,9 @@ const BASE_GUIDANCE =
   'memory_search(query) 是混合检索：向量 + BM25 经 RRF 融合，记忆再乘认知激活，最后 MMR 多样性重排，' +
   '每条命中带 id/chunkId、sourceType（workspace/memory）、行号、符号/标题与可解释 scoreBreakdown（长片段默认截断在 400 字以保护上下文窗口）；' +
   '当命中项 truncated=true 需要看完整函数或完整证据时，用 memory_recall(id=命中的id) 无损展开全文，超长内容可加 toFile=true 旁路落盘读取以保住 Prefix Cache；' +
-  'memory_save / memory_recall / memory_forget / memory_list 管理五类认知记忆（fact、convention、decision、debug、procedural）：' +
-  '同 key 更新形成取代链（工作记忆会自动标注近期被取代的旧结论），不同 key 的高相似内容会作为 potentialConflicts 警示；' +
+  'memory_save / memory_recall / memory_forget / memory_list 管理六类认知记忆（fact、convention、decision、debug、procedural、pitfall 已证伪避坑）：' +
+  '踩过已证伪的死胡同或环境大坑请用 kind="pitfall"（可附 notApplicableWhen 不适用条件，长效低衰减防后续会话重蹈覆辙）；' +
+  '写入时默认自动锚定非代码段中的相对日期（昨天/上周五 -> YYYY-MM-DD），传 dedupe=true 可对高重合内容自动强化归并，同 key 更新形成取代链；' +
   'memory_context 按 Token 预算把置顶/约定/流程、query 相关、认知激活三层装配成可直接注入 prompt 的 Markdown；' +
   'memory_consolidate 预览或执行过期归档、近似去重与陈旧调试记忆清理；memory_status 查看存储引擎、向量规模与 embedding 去向（用户也可直接输入 /memory 查看或执行运维操作）。' +
   '新会话首次处理项目任务时用 memory_context(scope=项目名) 读取事实和经验，记忆只供参考。' +
@@ -95,7 +103,7 @@ function searchHitView(hit) {
   const breakdown = hit?.scoreBreakdown || {}
   if (hit?.sourceType === 'memory') {
     const row = hit.memory || {}
-    const value = String(row.value ?? '')
+    const value = stripLoneSurrogates(redactSensitive(String(row.value ?? '')))
     return {
       sourceType: 'memory',
       id: hit.id,
@@ -104,8 +112,9 @@ function searchHitView(hit) {
       key: row.key,
       kind: row.kind,
       memoryClass: row.memoryClass,
-      evidence: row.evidence,
-      value: value.slice(0, 400),
+      evidence: typeof row.evidence === 'string' ? stripLoneSurrogates(redactSensitive(row.evidence)) : row.evidence,
+      notApplicableWhen: typeof row.notApplicableWhen === 'string' ? stripLoneSurrogates(redactSensitive(row.notApplicableWhen)) : null,
+      value: truncateSafe(value, 400),
       truncated: value.length > 400,
       textLength: value.length,
       pinned: row.pinned === true,
@@ -119,7 +128,7 @@ function searchHitView(hit) {
     }
   }
   const meta = hit?.meta || {}
-  const text = String(meta.text ?? '')
+  const text = stripLoneSurrogates(redactSensitive(String(meta.text ?? '')))
   return {
     sourceType: 'workspace',
     id: hit?.id ?? null,
@@ -134,7 +143,7 @@ function searchHitView(hit) {
     headingPath: meta.headingPath,
     language: meta.language,
     score: hit?.score,
-    text: text.slice(0, 400),
+    text: truncateSafe(text, 400),
     truncated: meta.truncated === true || text.length > 400,
     textLength: meta.textLength ?? text.length,
     contentHash: meta.contentHash ?? null,
@@ -264,18 +273,25 @@ const tools = () => [
           const score = h.score != null ? '  score=' + h.score : ''
           const detail = breakdownSummary(h.scoreBreakdown)
           if (h.sourceType === 'memory') {
-            return '\n[' + (i + 1) + '] memory (' + (h.kind || 'fact') + ') ' + (h.scope || 'global') + '/' + (h.key || '?') + (h.id ? ' [id=' + h.id + ']' : '') + (h.pinned ? ' [pinned]' : '') + score +
+            const kindLabel = h.kind === 'pitfall' ? '⛔ pitfall/避坑' : (h.kind || 'fact')
+            const cleanVal = neutralizeUntrustedBoundary(redactSensitive(String(h.value || '').replace(/\s*\n\s*/g, ' ')))
+            const naLine = h.notApplicableWhen
+              ? '\n    [不适用条件：' + truncateSafe(neutralizeUntrustedBoundary(redactSensitive(String(h.notApplicableWhen))), 140) + ']'
+              : ''
+            return '\n[' + (i + 1) + '] memory (' + kindLabel + ') ' + (h.scope || 'global') + '/' + (h.key || '?') + (h.id ? ' [id=' + h.id + ']' : '') + (h.pinned ? ' [pinned]' : '') + score +
               (detail ? '\n    ' + detail : '') +
-              '\n    ' + String(h.value || '').replace(/\s*\n\s*/g, ' ').slice(0, 300) +
-              (h.truncated || String(h.value || '').length > 300 ? '…（已截断，可用 memory_recall(id="' + (h.id || '') + '") 展开全文）' : '')
+              naLine +
+              '\n    ' + truncateSafe(cleanVal, 300) +
+              (h.truncated || cleanVal.length > 300 ? '…（已截断，可用 memory_recall(id="' + (h.id || '') + '") 展开全文）' : '')
           }
+          const cleanWs = neutralizeUntrustedBoundary(redactSensitive(String(h.text || '').replace(/\s*\n\s*/g, ' ')))
           return '\n[' + (i + 1) + '] workspace ' + (h.file || '(未知文件)') + lineRange(h) +
             (h.symbolName ? ' · ' + h.symbolName + (h.symbolKind ? ' (' + h.symbolKind + ')' : '') : '') +
             (h.id ? ' [id=' + h.id + ']' : '') +
-            (h.headingPath ? '\n    § ' + String(h.headingPath).slice(0, 120) : '') + score +
+            (h.headingPath ? '\n    § ' + truncateSafe(String(h.headingPath), 120) : '') + score +
             (detail ? '\n    ' + detail : '') +
-            '\n    ' + String(h.text || '').replace(/\s*\n\s*/g, ' ').slice(0, 300) +
-            (h.truncated || String(h.text || '').length > 300 ? '…（片段已截断，可用 memory_recall(id="' + (h.id || '') + '") 或 toFile=true 无损展开）' : '') +
+            '\n    ' + truncateSafe(cleanWs, 300) +
+            (h.truncated || cleanWs.length > 300 ? '…（片段已截断，可用 memory_recall(id="' + (h.id || '') + '") 或 toFile=true 无损展开）' : '') +
             (h.root ? '\n    root=' + h.root : '')
         })
         const fallback = value.fallbackReason ? '\n\n⚠ 已降级：' + value.fallbackReason : ''
@@ -322,6 +338,11 @@ const tools = () => [
           id: { type: 'string' }, kind: { type: 'string' }, memoryClass: { type: 'string' }, scope: { type: 'string' },
           hasVector: { type: 'boolean' },
           expiresAt: { type: 'string' },
+          notApplicableWhen: { type: 'string' },
+          deduped: { type: 'boolean' },
+          mergedIntoKey: { type: 'string' },
+          mergedIntoId: { type: 'string' },
+          mergeSimilarity: { type: 'number' },
           potentialConflicts: { type: 'array', items: { type: 'object', additionalProperties: true } },
           supersededIds: { type: 'array', items: { type: 'string' } },
         },
@@ -329,7 +350,15 @@ const tools = () => [
       render: (_args, value) => {
         if (value.unknown) return [{ type: 'text', text: '保存结果未知，请先 recall 核对，未自动重试。' }]
         if (!value.saved) return [{ type: 'text', text: '保存被拒绝：' + value.error }]
-        const lines = ['已记住：' + value.key + (value.kind ? '（' + value.kind + '）' : '') + (value.memoryClass ? ' [' + value.memoryClass + ']' : '')]
+        if (value.deduped) {
+          return [{
+            type: 'text',
+            text: `已自动归并强化既有记忆：${value.mergedIntoKey || value.key} [id=${value.mergedIntoId || value.id}]（similarity=${value.mergeSimilarity ?? 1}，未新建重复条目，已累加访问计数并合并标签）。`,
+          }]
+        }
+        const kindText = value.kind === 'pitfall' ? '⛔ pitfall/避坑' : value.kind
+        const lines = ['已记住：' + value.key + (kindText ? '（' + kindText + '）' : '') + (value.memoryClass ? ' [' + value.memoryClass + ']' : '')]
+        if (value.notApplicableWhen) lines.push('不适用边界：' + truncateSafe(stripLoneSurrogates(value.notApplicableWhen), 200))
         if (value.memoryClass === 'semantic' && !value.hasVector) lines.push('已写入 SQLite，已加入向量队列。默认使用本地全文检索。')
         if (value.scope) lines.push('scope=' + value.scope + (value.expiresAt ? '  expiresAt=' + value.expiresAt : '  （永不过期）'))
         if (value.supersededIds && value.supersededIds.length) {
@@ -339,9 +368,9 @@ const tools = () => [
           lines.push('⚠ **同 scope 下有 ' + value.potentialConflicts.length + ' 条高相似的不同 key 记忆**（可能是重复或冲突，未阻断保存）：')
           for (const conflict of value.potentialConflicts) {
             lines.push('  - ' + conflict.key + '（similarity=' + conflict.similarity + '，' + (conflict.kind || 'fact') + '）：' +
-              String(conflict.value || '').replace(/\s*\n\s*/g, ' ').slice(0, 120))
+              truncateSafe(neutralizeUntrustedBoundary(redactSensitive(String(conflict.value || '').replace(/\s*\n\s*/g, ' '))), 120))
           }
-          lines.push('下一步：确认是否应该合并/忘记其中一条（memory_list / memory_forget / memory_consolidate）。')
+          lines.push('下一步：确认是否应该合并/忘记其中一条（memory_list / memory_forget / memory_consolidate），或下次传 dedupe=true 自动归并。')
         }
         return [{ type: 'text', text: lines.join('\n') }]
       },
@@ -353,12 +382,15 @@ const tools = () => [
           memoryClass: args.memoryClass,
           reason: args.reason,
           evidence: args.evidence,
+          notApplicableWhen: args.notApplicableWhen,
           ttlDays: args.ttlDays,
           importance: args.importance,
           confidence: args.confidence,
           tags: args.tags,
           pinned: args.pinned === true,
           supersedes: args.supersedes,
+          dedupe: args.dedupe,
+          anchorDates: args.anchorDates,
           source: buildProducer({ runtime: 'dsh' }),
         })
         recordSessionMemorySave()
@@ -407,25 +439,27 @@ const tools = () => [
             type: 'text',
             text: `[workspace] ${value.relPath || value.absPath || value.id}${range}` +
               (value.symbolName ? ` · ${value.symbolName}` : '') +
-              '\n' + String(value.text ?? ''),
+              '\n' + neutralizeUntrustedBoundary(redactSensitive(String(value.text ?? ''))),
           }]
         }
         const meta = {
           id: value.id,
           kind: value.kind,
           reason: value.reason,
+          ...(value.notApplicableWhen ? { notApplicableWhen: value.notApplicableWhen } : {}),
           scope: value.scope,
           source: value.source,
           expiresAt: value.expiresAt,
           expired: value.expired,
           accessCount: value.accessCount,
         }
-        const lines = [(value.key || value.id) + ' = ' + value.value, JSON.stringify(meta)]
+        const safeVal = neutralizeUntrustedBoundary(redactSensitive(String(value.value ?? '')))
+        const lines = [(value.key || value.id) + ' = ' + safeVal, JSON.stringify(meta)]
         if (Array.isArray(value.history) && value.history.length) {
           lines.push('历史版本（旧 → 更旧）：')
           for (const row of value.history) {
             lines.push('  - ' + (row.updatedAt ? new Date(Number(row.updatedAt)).toISOString() : '?') + '  ' +
-              String(row.value ?? '').replace(/\s*\n\s*/g, ' ').slice(0, 200))
+              truncateSafe(neutralizeUntrustedBoundary(redactSensitive(String(row.value ?? '').replace(/\s*\n\s*/g, ' '))), 200))
           }
         }
         return [{ type: 'text', text: lines.join('\n') }]
@@ -445,8 +479,8 @@ const tools = () => [
       if (args.toFile === true && r.filePath) {
         // toFile 旁路模式下只返回路径与摘要预览，避免把数千字正文再重复塞回工具 JSON
         const copy = { ...r }
-        if (typeof copy.value === 'string' && copy.value.length > 300) copy.value = copy.value.slice(0, 300) + '…（全文已写入 filePath）'
-        if (typeof copy.text === 'string' && copy.text.length > 300) copy.text = copy.text.slice(0, 300) + '…（全文已写入 filePath）'
+        if (typeof copy.value === 'string' && copy.value.length > 300) copy.value = truncateSafe(redactSensitive(copy.value), 300) + '…（全文已写入 filePath）'
+        if (typeof copy.text === 'string' && copy.text.length > 300) copy.text = truncateSafe(redactSensitive(copy.text), 300) + '…（全文已写入 filePath）'
         return { found: true, ...copy }
       }
       return { found: true, ...r }
@@ -606,11 +640,12 @@ const tools = () => [
         const rows = Array.isArray(value.memories) ? value.memories : []
         if (!rows.length) return [{ type: 'text', text: '没有匹配的记忆（可按 scope/kind/tag 放宽条件，或 includeExpired=true）。' }]
         const lines = rows.map((row, i) =>
-          '\n[' + (i + 1) + '] ' + (row.scope || 'global') + '/' + row.key + ' [' + (row.memoryClass || 'fact') + '] (' + (row.kind || 'fact') + ')' +
+          '\n[' + (i + 1) + '] ' + (row.scope || 'global') + '/' + row.key + ' [' + (row.memoryClass || 'fact') + '] (' + (row.kind === 'pitfall' ? '⛔ pitfall' : (row.kind || 'fact')) + ')' +
           (row.pinned ? ' [pinned]' : '') + (row.expired ? ' [expired]' : '') +
           '  importance=' + row.importance + ' confidence=' + row.confidence +
           (row.expiresAt ? '  expiresAt=' + row.expiresAt : '') +
-          '\n    ' + String(row.value || '').replace(/\s*\n\s*/g, ' ').slice(0, 300))
+          (row.notApplicableWhen ? '\n    [不适用条件：' + truncateSafe(neutralizeUntrustedBoundary(redactSensitive(String(row.notApplicableWhen))), 140) + ']' : '') +
+          '\n    ' + truncateSafe(neutralizeUntrustedBoundary(redactSensitive(String(row.value || '').replace(/\s*\n\s*/g, ' '))), 300))
         return [{ type: 'text', text: '共 ' + rows.length + ' 条记忆' + lines.join('') }]
       },
     },
@@ -637,6 +672,7 @@ const tools = () => [
           kind: row.kind,
           memoryClass: row.memoryClass,
           evidence: row.evidence,
+          notApplicableWhen: row.notApplicableWhen,
           reason: row.reason,
           tags: row.tags,
           importance: row.importance,
@@ -871,7 +907,7 @@ function attachTurn1WorkingMemory(ctx, options) {
           includeGlobal: true,
         })
         if (assembled?.items?.length > 0 && assembled.text) {
-          entry.cachedBlock = `<dsh-memory-bootstrap scope="${assembled.scope}">\n${assembled.text}\n</dsh-memory-bootstrap>\n\n`
+          entry.cachedBlock = renderBootstrapMemoryBlock({ scope: assembled.scope, text: assembled.text })
         }
       } catch { /* 同步读取忙或空库时静默跳过，绝不阻断模型请求 */ }
     }
@@ -916,6 +952,7 @@ export async function handleMemorySlashCommand(invocation, ctx = null) {
           '  /memory index <absPath>     — 增量索引指定工作区目录',
           '  /memory consolidate [apply] — 预览（默认）或执行（加 apply）过期/重复/陈旧记忆整合',
           '  /memory vectorize           — 立即处理待向量化的 semantic 记忆队列',
+          '  /memory export [scope]      — 导出人类可读的 Markdown 记忆原件手册（含取代历史链与读侧脱敏）',
         ].join('\n'),
       }
     }
@@ -993,6 +1030,15 @@ export async function handleMemorySlashCommand(invocation, ctx = null) {
         text: r.deferred
           ? `语义向量化暂缓（纯本地 FTS5 模式，队列保留 ${r.pending} 条；配置 DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=ollama 可启用本机零外发向量）。`
           : `语义向量化完成：成功 ${r.processed} 条，失败 ${r.failed} 条，剩余待处理 ${r.pending} 条。`,
+      }
+    }
+
+    if (action === 'export') {
+      const scope = argText || undefined
+      const r = await mem().exportMarkdownAsync({ scope, includeArchived: false, includeHistory: true, writeFile: true })
+      return {
+        kind: 'success',
+        text: `已导出 ${r.count} 条记忆（scope=${r.scope}）到人类可读 Markdown 手册：${r.filePath}（${r.writtenBytes} 字节）。`,
       }
     }
 
@@ -1124,6 +1170,17 @@ function makeWebRoutes(ctx) {
           const out = await mem().consolidateAsync({
             scope: body.scope || undefined,
             dryRun: body.dryRun !== false,
+          })
+          writeJson(res, 200, out)
+          return
+        }
+        if (method === 'POST' && rest === '/export') {
+          const body = await readJsonBody(req)
+          const out = await mem().exportMarkdownAsync({
+            scope: body.scope || undefined,
+            includeArchived: body.includeArchived === true,
+            includeHistory: body.includeHistory !== false,
+            writeFile: body.writeFile !== false,
           })
           writeJson(res, 200, out)
           return

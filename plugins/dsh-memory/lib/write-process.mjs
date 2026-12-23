@@ -4,7 +4,7 @@
 // 这里只做三件事：save（含写时冲突检测）、forget（软/硬）、consolidate。
 // 读路径在 read-worker.mjs，索引路径在 index-process.mjs。
 import { MemoryStorageV2 } from "./storage-v2.mjs";
-import { detectMemoryConflicts, decorateMemory, consolidateMemories, memoryValueText } from "./memory.mjs";
+import { detectMemoryConflicts, findDedupeTarget, decorateMemory, consolidateMemories, memoryValueText } from "./memory.mjs";
 
 const [dataDir, project = "default", quantized = "0", configJson = null] = process.argv.slice(2);
 let vectorConfig = {};
@@ -47,35 +47,78 @@ process.on("message", async (message) => {
         const scope = message.scope || "global";
         // 对象型 value 先按 JSON 文本归一化，供冲突检测与存储共用同一份内容。
         const valueText = memoryValueText(message.value);
-        const conflicts = detectMemoryConflicts(storage, {
-          scope,
-          key: message.key,
-          value: valueText,
-          reason: metadata.reason,
-          denseVector: message.denseVector,
-        });
-        const saved = storage.saveMemory({
-          scope,
-          key: message.key,
-          value: valueText,
-          kind: metadata.kind,
-          memoryClass: metadata.memoryClass,
-          reason: metadata.reason,
-          evidence: metadata.evidence,
-          tags: metadata.tags,
-          importance: metadata.importance,
-          confidence: metadata.confidence,
-          pinned: metadata.pinned,
-          expiresAt: metadata.expiresAtMs,
-          source: metadata.source,
-          supersedesId: metadata.supersedesId,
-          denseVector: message.denseVector,
-        });
-        value = {
-          ...decorateMemory(saved),
-          potentialConflicts: conflicts,
-          supersededIds: Array.isArray(saved.supersededIds) ? saved.supersededIds : [],
-        };
+        const nowMs = Number.isFinite(Number(metadata.nowMs)) ? Number(metadata.nowMs) : Date.now();
+        let mergedResult = null;
+        if (metadata.dedupe) {
+          const target = findDedupeTarget(storage, {
+            scope,
+            key: message.key,
+            kind: metadata.kind,
+            valueText,
+            threshold: metadata.dedupeThreshold,
+            now: nowMs,
+          });
+          if (target) {
+            const reinforced = storage.reinforceMemory(target.memory.id, {
+              incomingKey: message.key,
+              similarity: target.similarity,
+              tags: metadata.tags,
+              importance: metadata.importance,
+              confidence: metadata.confidence,
+              pinned: metadata.pinned,
+              evidence: metadata.evidence,
+              notApplicableWhen: metadata.notApplicableWhen,
+              now: nowMs,
+            });
+            if (reinforced) {
+              mergedResult = {
+                ...decorateMemory(reinforced),
+                deduped: true,
+                mergedIntoId: reinforced.id,
+                mergedIntoKey: reinforced.key,
+                mergeSimilarity: target.similarity,
+                potentialConflicts: [],
+                supersededIds: [],
+              };
+            }
+          }
+        }
+        if (mergedResult) {
+          value = mergedResult;
+        } else {
+          const conflicts = detectMemoryConflicts(storage, {
+            scope,
+            key: message.key,
+            value: valueText,
+            reason: metadata.reason,
+            denseVector: message.denseVector,
+          });
+          const saved = storage.saveMemory({
+            scope,
+            key: message.key,
+            value: valueText,
+            kind: metadata.kind,
+            memoryClass: metadata.memoryClass,
+            reason: metadata.reason,
+            evidence: metadata.evidence,
+            notApplicableWhen: metadata.notApplicableWhen,
+            tags: metadata.tags,
+            importance: metadata.importance,
+            confidence: metadata.confidence,
+            pinned: metadata.pinned,
+            expiresAt: metadata.expiresAtMs,
+            source: metadata.source,
+            supersedesId: metadata.supersedesId,
+            denseVector: message.denseVector,
+            now: nowMs,
+          });
+          value = {
+            ...decorateMemory(saved),
+            deduped: false,
+            potentialConflicts: conflicts,
+            supersededIds: Array.isArray(saved.supersededIds) ? saved.supersededIds : [],
+          };
+        }
       } else if (message.action === "forget") {
         value = storage.forgetMemory(message.key, message.scope || "global", {
           hard: message.hard === true,
