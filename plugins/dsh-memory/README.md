@@ -1,6 +1,6 @@
 # dsh-memory
 
-[![CI](https://github.com/lemonmmice/dsh-agent-toolchain/actions/workflows/ci.yml/badge.svg)](https://github.com/lemonmmice/dsh-agent-toolchain/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/@dsh-agent-toolchain/dsh-memory.svg)](https://www.npmjs.com/package/@dsh-agent-toolchain/dsh-memory) [Windows x64 v1.2.0](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.2.0/dsh-memory-1.2.0-win32-x64.tgz) · [SHA-256](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.2.0/dsh-memory-1.2.0-win32-x64.tgz.sha256) · [Architecture](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-architecture.md)
+[![CI](https://github.com/lemonmmice/dsh-agent-toolchain/actions/workflows/ci.yml/badge.svg)](https://github.com/lemonmmice/dsh-agent-toolchain/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/@dsh-agent-toolchain/dsh-memory.svg)](https://www.npmjs.com/package/@dsh-agent-toolchain/dsh-memory) [Windows x64 v1.3.0](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.3.0/dsh-memory-1.3.0-win32-x64.tgz) · [SHA-256](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.3.0/dsh-memory-1.3.0-win32-x64.tgz.sha256) · [Architecture](https://github.com/lemonmmice/dsh-agent-toolchain/blob/main/docs/memory-architecture.md)
 
 **Give your next coding session the evidence behind the last fix.** Save a verified fact while debugging, then keep the reusable lesson when the work is done. Search both locally without an API key.
 
@@ -76,10 +76,10 @@ For the official Electron desktop app, start it once to finish initialization, q
 dsh plugin --profile desktop add @dsh-agent-toolchain/dsh-memory
 ```
 
-Install directly from the GitHub Release `v1.2.0` archive when you do not want to wait for npm mirror sync:
+Install directly from the GitHub Release `v1.3.0` archive when you do not want to wait for npm mirror sync:
 
 ```powershell
-dsh plugin --profile web add https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.2.0/dsh-memory-1.2.0-win32-x64.tgz
+dsh plugin --profile web add https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.3.0/dsh-memory-1.3.0-win32-x64.tgz
 ```
 
 Restart the profile you installed into. Ask your agent to run `memory_status`. Expect `sqlite-fts5+dshvec` and two `local` embedding endpoints. If the profile already loads a source copy, remove the duplicate registration before installing.
@@ -90,13 +90,19 @@ Restart the profile you installed into. Ask your agent to run `memory_status`. E
 Download both links above into the same directory. Run in PowerShell from that directory.
 
 ```powershell
-$file = 'dsh-memory-1.2.0-win32-x64.tgz'
+$file = 'dsh-memory-1.3.0-win32-x64.tgz'
 $expected = (Get-Content "$file.sha256" -Raw).Split(' ')[0]
 if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
 dsh plugin --profile web add (Resolve-Path $file).Path
 ```
 
 </details>
+
+## What's New in v1.3.0 (Rust Native Hot-Path Acceleration)
+
+- **Native Rust CJK & Code Batch Tokenizer (`text.rs`)**: Single-pass UTF-16-capped CJK unigram/bigram + camelCase/SCREAMING_SNAKE/error-code tokenizer (`tokenizeBatch`, `buildFtsQuery`, `tokenHashesF64`) inside `memory-store.node`, speeding up workspace FTS5 tokenization **15.3x** (`922.8 ms -> 60.2 ms` across 12,500 chunks) with 0 token diffs across 436 source files and automatic pure-JS fallback.
+- **420x Faster Native $O(N^2)$ Jaccard Consolidation & MMR Lexical Similarity**: FxHash `u32` string-interned sorted token sets paired with a 128-bit bloom-filter pre-screen (`consolidateDuplicatesNative`, `lexicalSimilaritiesNative`), cutting 2,000-memory pairwise deduplication from **`3,759.9 ms` to `8.94 ms`**.
+- **Unrolled SQ8 SIMD Dot Product & Zero-Copy N-API Vectors**: 8-lane unrolled `i32` SQ8 cosine scoring in `compact.rs` and zero-copy `.as_ref()` `Float32Array` reads in `lib.rs`, plus $O(1)$ prefix-sum chunker range scans (`chunker.mjs`) and precompiled literal-screened secret rules (`sensitive.mjs`).
 
 ## What's New in v1.2.0 (Cordis Lifecycle, Lossless Expansion & `billion-context` Synergy)
 

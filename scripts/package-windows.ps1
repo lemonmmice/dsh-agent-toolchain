@@ -31,7 +31,7 @@ try {
     if (-not $SkipBuild) {
         Invoke-Checked 'npm.cmd' @('ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund')
         Invoke-Checked 'npm.cmd' @('ci', '--prefix', 'mcp', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund')
-        foreach ($build in @('build:capture-store', 'build:memory-store', 'build:trace-fold', 'build:terminal-inspector')) {
+        foreach ($build in @('build:runtime', 'build:capture-store', 'build:memory-store', 'build:trace-fold', 'build:terminal-inspector')) {
             Invoke-Checked 'npm.cmd' @('run', $build)
         }
         $publishTargets = @(
@@ -44,9 +44,11 @@ try {
         }
     }
     $required = @(
+        'mcp/bin/win32-x64',
         'plugins/dsh-api-visualizer/bin/win32-x64',
         'plugins/dsh-memory/bin/win32-x64',
         'plugins/dsh-perf/bin/win32-x64',
+        'plugins/dsh-ui-drive/bin/win32-x64',
         'plugins/dsh-win-terminal-inspector/bin/win32-x64',
         'tools/dumpstack/publish-x86/DumpStack.exe',
         'tools/heaproots/publish-x86/HeapRoots.exe',
@@ -69,9 +71,11 @@ try {
         Copy-Item -LiteralPath (Join-Path $repoRoot $relativePath) -Destination $destination
     }
     $artifactDirectories = @(
+        'mcp/bin/win32-x64',
         'plugins/dsh-api-visualizer/bin/win32-x64',
         'plugins/dsh-memory/bin/win32-x64',
         'plugins/dsh-perf/bin/win32-x64',
+        'plugins/dsh-ui-drive/bin/win32-x64',
         'plugins/dsh-win-terminal-inspector/bin/win32-x64',
         'plugins/dsh-perf/bin/uifreeze',
         'tools/dumpstack/publish-x86',
