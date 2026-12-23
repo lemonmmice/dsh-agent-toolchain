@@ -159,13 +159,40 @@ export function cognitiveActivation(memory = {}, now = Date.now()) {
  * 要比较 O(n²) 对）可以复用它，避免每对都重新分词。
  */
 export function tokenSetSimilarity(a, b) {
-  const left = a instanceof Set ? a : tokenSet(a);
-  const right = b instanceof Set ? b : tokenSet(b);
-  if (left.size === 0 || right.size === 0) return 0;
-  const [small, large] = left.size <= right.size ? [left, right] : [right, left];
+  const left = (a instanceof Set || a?._h) ? a : tokenSet(a);
+  const right = (b instanceof Set || b?._h) ? b : tokenSet(b);
+  if (left._h && right._h) {
+    const ha = left._h;
+    const hb = right._h;
+    const la = ha.length;
+    const lb = hb.length;
+    if (la === 0 || lb === 0) return 0;
+    let i = 0;
+    let j = 0;
+    let intersection = 0;
+    while (i < la && j < lb) {
+      const va = ha[i];
+      const vb = hb[j];
+      if (va === vb) {
+        intersection++;
+        i++;
+        j++;
+      } else if (va < vb) {
+        i++;
+      } else {
+        j++;
+      }
+    }
+    const union = la + lb - intersection;
+    return union > 0 ? intersection / union : 0;
+  }
+  const leftSet = left instanceof Set ? left : tokenSet(String(a ?? ""));
+  const rightSet = right instanceof Set ? right : tokenSet(String(b ?? ""));
+  if (leftSet.size === 0 || rightSet.size === 0) return 0;
+  const [small, large] = leftSet.size <= rightSet.size ? [leftSet, rightSet] : [rightSet, leftSet];
   let intersection = 0;
   for (const token of small) if (large.has(token)) intersection++;
-  const union = left.size + right.size - intersection;
+  const union = leftSet.size + rightSet.size - intersection;
   return union > 0 ? intersection / union : 0;
 }
 

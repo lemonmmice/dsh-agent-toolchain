@@ -24,6 +24,8 @@
  * 解析是纯函数（对夹具 `jit-rundown.xml` 离线验证）；解码 etl→xml 的编排在 trace.mjs（复用 tracerpt）。
  */
 
+import { tryTraceFoldNative } from './native-fold.mjs'
+
 /** XML 实体还原（方法名里常见 &lt;&gt;c__DisplayClass、&amp;）。 */
 function unent(s) {
   return String(s)
@@ -58,6 +60,16 @@ export function parseMethodEntry(block) {
  */
 export function parseJitMethodsText(xmlText) {
   const text = String(xmlText || '')
+  const native = tryTraceFoldNative()
+  if (native && typeof native.parseJitMethodsNative === 'function') {
+    const byPid = new Map()
+    for (const r of native.parseJitMethodsNative(text)) {
+      let bucket = byPid.get(r.pid)
+      if (!bucket) { bucket = []; byPid.set(r.pid, bucket) }
+      bucket.push({ start: BigInt('0x' + r.startHex), end: BigInt('0x' + r.endHex), name: r.name })
+    }
+    return byPid
+  }
   const blocks = text.split(/(?=<Event\b)/).filter((b) => /<Event\b/.test(b))
   const byPid = new Map()
   for (const b of blocks) {
@@ -107,6 +119,18 @@ export function lookupMethod(sorted, addr) {
  * @param {(pid:string)=>boolean} [pidFilter] 只保留通过的 pid（省内存；默认全收）
  */
 export async function buildJitMapStreaming(xmlPath, pidFilter) {
+  const native = tryTraceFoldNative()
+  if (native && typeof native.readJitMethodsFileNative === 'function') {
+    const rows = await native.readJitMethodsFileNative(String(xmlPath))
+    const byPid = new Map()
+    for (const r of rows) {
+      if (pidFilter && !pidFilter(r.pid)) continue
+      let bucket = byPid.get(r.pid)
+      if (!bucket) { bucket = []; byPid.set(r.pid, bucket) }
+      bucket.push({ start: BigInt('0x' + r.startHex), end: BigInt('0x' + r.endHex), name: r.name })
+    }
+    return finalizeJitMap(byPid)
+  }
   const { createReadStream } = await import('node:fs')
   const { createInterface } = await import('node:readline')
   const byPid = new Map()

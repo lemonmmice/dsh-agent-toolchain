@@ -14,6 +14,14 @@ if (!target) throw new Error('Unsupported trace-fold platform: ' + process.platf
 const targetDir = join(root, '.dsh-agent-toolchain', 'native')
 const env = { ...process.env }
 if (process.platform === 'win32') env.RUSTFLAGS = [env.RUSTFLAGS, '-C target-feature=+crt-static'].filter(Boolean).join(' ')
+const flags = env.CARGO_ENCODED_RUSTFLAGS?.split("\x1f") ?? (env.RUSTFLAGS || "").split(/\s+/).filter(Boolean)
+for (const prefix of [root, env.CARGO_HOME, env.USERPROFILE, env.HOME].filter(Boolean)) {
+  flags.push("--remap-path-prefix=" + prefix + "=/build")
+}
+if (process.platform === 'win32') {
+  flags.push('-C', 'link-arg=/DEBUG:NONE')
+}
+env.CARGO_ENCODED_RUSTFLAGS = flags.join("\x1f")
 const result = spawnSync('cargo', [
   'build', '--release', '--locked', '--manifest-path', join(root, 'native', 'trace-fold', 'Cargo.toml'),
   '--target', target, '--target-dir', targetDir,

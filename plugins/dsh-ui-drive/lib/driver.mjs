@@ -1512,6 +1512,7 @@ export function makeDriver(cfg) {  const c = {
 
     if (supportsNativeUia({ ...args, action })) {
       const result = await runNativeUia({ ...args, action, procId, winHandle,
+        ...(shotPlan ? { out: shotPlan.path } : {}),
         procName: c.procName, winTitle: winTitle || c.windowName, allowSideEffects,
         timeoutMs: Number(args.timeoutMs) > 0 ? Number(args.timeoutMs) : c.defaultTimeoutMs }, { session: nativeUia })
       if (action === 'doubleclick' && result.notExecuted === true && result.unknown !== true && result.errorCode === 'UIA_PROVIDER_ROOT_HIT') {
@@ -2446,7 +2447,7 @@ export function makeDriver(cfg) {  const c = {
     // （逐步的快照新鲜度门仍列 v2：flow 是预排序列、没有逐步 snapshotId。）
     const sideEffectSteps = steps.filter((s) => s && !['wait', 'expect'].includes(normAction(s.action)) && isSideEffectKind(classifyAction(s.action)))
     const guarded = sideEffectSteps.some(step => step.approvalId) || Boolean(policy.needsCheck?.() || policy.estopFilePath?.())
-    const sequential = guarded || envOr('DSH_UI_BACKEND') === 'rust' || steps.some(step => step.visualFallback === true || (step.procId && step.procId !== steps[0].procId))
+    const sequential = guarded || envOr('DSH_UI_BACKEND') === 'rust' || steps.every(step => step && supportsNativeUia({ ...step, action: normAction(step.action) })) || steps.some(step => step.visualFallback === true || (step.procId && step.procId !== steps[0].procId))
     let flowTarget = c.clientExe ? { exe: c.clientExe } : null
     if (!flowTarget) flowTarget = await resolveIdentity({ procId: steps[0]?.procId || 0 })
     if (guarded && sideEffectSteps.length) {

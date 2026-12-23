@@ -1,8 +1,9 @@
 pub mod fold;
+pub mod xml;
 
 #[cfg(feature = "addon")]
 mod addon {
-    use crate::fold;
+    use crate::{fold, xml};
     use napi::{
         Env, Task,
         bindgen_prelude::{AsyncTask, Float64Array},
@@ -164,9 +165,9 @@ mod addon {
             for bucket in buckets {
                 let mut methods = Vec::new();
                 for m in bucket.methods {
-                    let start = fold::bigint(&m.start)
+                    let start = fold::parse_addr(&m.start)
                         .ok_or_else(|| napi::Error::from_reason("Invalid JIT start address"))?;
-                    let end = fold::bigint(&m.end)
+                    let end = fold::parse_addr(&m.end)
                         .ok_or_else(|| napi::Error::from_reason("Invalid JIT end address"))?;
                     methods.push(fold::Method {
                         start,
@@ -181,5 +182,141 @@ mod addon {
                 options: Some(options),
             }))
         }
+    }
+
+    #[napi(object)]
+    pub struct ClrEventJs {
+        pub time_ms: f64,
+        pub raw_time: String,
+        pub kind: String,
+        pub task: String,
+        pub opcode: String,
+        pub process_id: Option<f64>,
+        pub clr_instance_id: Option<f64>,
+        pub block: String,
+    }
+
+    #[napi(object)]
+    pub struct ClrStreamResultJs {
+        pub events: Vec<ClrEventJs>,
+        pub original_parsed_events: u32,
+        pub available_process_ids: Vec<f64>,
+    }
+
+    #[napi(object)]
+    pub struct JitMethodJs {
+        pub pid: String,
+        pub start_hex: String,
+        pub end_hex: String,
+        pub name: String,
+    }
+
+    fn map_clr_row(r: xml::ClrEventRow) -> ClrEventJs {
+        ClrEventJs {
+            time_ms: r.time_ms,
+            raw_time: r.raw_time,
+            kind: r.kind,
+            task: r.task,
+            opcode: r.opcode,
+            process_id: r.process_id,
+            clr_instance_id: r.clr_instance_id,
+            block: r.block,
+        }
+    }
+
+    fn map_jit_row(r: xml::JitMethodRow) -> JitMethodJs {
+        JitMethodJs {
+            pid: r.pid,
+            start_hex: r.start_hex,
+            end_hex: r.end_hex,
+            name: r.name,
+        }
+    }
+
+    #[napi]
+    pub fn parse_clr_events_native(xml_text: String) -> Vec<ClrEventJs> {
+        xml::parse_clr_events_text(&xml_text)
+            .into_iter()
+            .map(map_clr_row)
+            .collect()
+    }
+
+    pub struct ClrStreamTask {
+        path: String,
+        pid: Option<f64>,
+        max_bytes: Option<f64>,
+        max_event_bytes: usize,
+        max_events: usize,
+        max_retained_bytes: usize,
+    }
+
+    impl Task for ClrStreamTask {
+        type Output = xml::ClrStreamOutput;
+        type JsValue = ClrStreamResultJs;
+        fn compute(&mut self) -> napi::Result<Self::Output> {
+            xml::read_clr_events_file(
+                std::path::Path::new(&self.path),
+                self.pid,
+                self.max_bytes,
+                self.max_event_bytes,
+                self.max_events,
+                self.max_retained_bytes,
+            )
+            .map_err(error)
+        }
+        fn resolve(&mut self, _: Env, out: Self::Output) -> napi::Result<Self::JsValue> {
+            Ok(ClrStreamResultJs {
+                events: out.events.into_iter().map(map_clr_row).collect(),
+                original_parsed_events: out.original_parsed_events,
+                available_process_ids: out.available_process_ids,
+            })
+        }
+    }
+
+    #[napi]
+    pub fn read_clr_events_file_native(
+        path: String,
+        pid: Option<f64>,
+        max_bytes: Option<f64>,
+        max_event_bytes: f64,
+        max_events: f64,
+        max_retained_bytes: f64,
+    ) -> AsyncTask<ClrStreamTask> {
+        AsyncTask::new(ClrStreamTask {
+            path,
+            pid,
+            max_bytes,
+            max_event_bytes: max_event_bytes.max(0.0) as usize,
+            max_events: max_events.max(0.0) as usize,
+            max_retained_bytes: max_retained_bytes.max(0.0) as usize,
+        })
+    }
+
+    #[napi]
+    pub fn parse_jit_methods_native(xml_text: String) -> Vec<JitMethodJs> {
+        xml::parse_jit_methods_text(&xml_text)
+            .into_iter()
+            .map(map_jit_row)
+            .collect()
+    }
+
+    pub struct JitFileTask {
+        path: String,
+    }
+
+    impl Task for JitFileTask {
+        type Output = Vec<xml::JitMethodRow>;
+        type JsValue = Vec<JitMethodJs>;
+        fn compute(&mut self) -> napi::Result<Self::Output> {
+            xml::read_jit_methods_file(std::path::Path::new(&self.path)).map_err(error)
+        }
+        fn resolve(&mut self, _: Env, out: Self::Output) -> napi::Result<Self::JsValue> {
+            Ok(out.into_iter().map(map_jit_row).collect())
+        }
+    }
+
+    #[napi]
+    pub fn read_jit_methods_file_native(path: String) -> AsyncTask<JitFileTask> {
+        AsyncTask::new(JitFileTask { path })
     }
 }

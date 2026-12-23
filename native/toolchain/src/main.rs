@@ -2,6 +2,7 @@ mod bridge;
 mod config;
 mod http;
 mod runtime;
+mod screenshot;
 mod storage;
 mod tasks;
 mod uia;

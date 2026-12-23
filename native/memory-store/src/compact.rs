@@ -169,6 +169,32 @@ pub fn dot_f32_unrolled(a: &[f32], b: &[f32]) -> f32 {
     ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7)) + tail
 }
 
+/// Symmetric dot product between two SQ8-quantized rows using 8 independent `i32`
+/// accumulators so LLVM auto-vectorizes into SIMD integer multiply-accumulate.
+pub fn dot_i8_unrolled(a: &[i8], b: &[i8]) -> i32 {
+    let n = a.len().min(b.len());
+    let (mut acc0, mut acc1, mut acc2, mut acc3) = (0i32, 0i32, 0i32, 0i32);
+    let (mut acc4, mut acc5, mut acc6, mut acc7) = (0i32, 0i32, 0i32, 0i32);
+    let mut i = 0;
+    while i + 8 <= n {
+        acc0 += i32::from(a[i]) * i32::from(b[i]);
+        acc1 += i32::from(a[i + 1]) * i32::from(b[i + 1]);
+        acc2 += i32::from(a[i + 2]) * i32::from(b[i + 2]);
+        acc3 += i32::from(a[i + 3]) * i32::from(b[i + 3]);
+        acc4 += i32::from(a[i + 4]) * i32::from(b[i + 4]);
+        acc5 += i32::from(a[i + 5]) * i32::from(b[i + 5]);
+        acc6 += i32::from(a[i + 6]) * i32::from(b[i + 6]);
+        acc7 += i32::from(a[i + 7]) * i32::from(b[i + 7]);
+        i += 8;
+    }
+    let mut tail = 0i32;
+    while i < n {
+        tail += i32::from(a[i]) * i32::from(b[i]);
+        i += 1;
+    }
+    ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7)) + tail
+}
+
 /// Asymmetric dot product: full-precision normalized `f32` query against an
 /// SQ8-stored row. `stored_i8[i] * scale` dequantizes the stored component.
 ///
@@ -718,10 +744,7 @@ impl CompactStore {
         if self.quantized {
             let a = &self.dense_i8[slot_a * dim..(slot_a + 1) * dim];
             let b = &self.dense_i8[slot_b * dim..(slot_b + 1) * dim];
-            let mut dot = 0.0f64;
-            for (left, right) in a.iter().zip(b) {
-                dot += f64::from(*left) * f64::from(*right);
-            }
+            let dot = f64::from(dot_i8_unrolled(a, b));
             let score = dot * f64::from(self.scales[slot_a]) * f64::from(self.scales[slot_b]);
             score.clamp(-1.0, 1.0) as f32
         } else {

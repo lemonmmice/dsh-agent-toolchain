@@ -2801,7 +2801,7 @@
   },
   {
     "name": "memory_index",
-    "description": "Index a local directory into long-term memory (SQLite FTS5 + Rust vector store). Two-level incremental: unchanged mtime/config is skipped without reading the file; a changed mtime with an unchanged content sha256 only refreshes metadata (no chunking, no re-embedding). Deleted files are swept inside the same vector batch, and sensitive files are skipped fail-closed. BOUNDED: each call stops at a time budget (budgetMs, default 60000) and reports the remaining files; call again to continue. A file is indexed all-or-nothing. PRIVACY: when a remote API key is configured, file chunks are embedded via the REMOTE endpoint — indexed content leaves this machine. Multiple roots coexist.",
+    "description": "Index a local directory into long-term memory (SQLite FTS5 + Rust vector store). Two-level incremental: unchanged mtime/config is skipped without reading the file; a changed mtime with an unchanged content sha256 only refreshes metadata (no chunking, no re-embedding). Deleted files are swept inside the same vector batch, and sensitive files are skipped fail-closed. BOUNDED: each call stops at a time budget (budgetMs, default 60000) and reports the remaining files; call again to continue. A file is indexed all-or-nothing. Workspace embeddings default to local bigram/BM25. File chunks leave this machine only when DSH_MEMORY_EMBED_PROVIDER explicitly selects a remote provider. Multiple roots coexist.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2883,8 +2883,16 @@
           "type": "string"
         },
         "kind": {
-          "description": "Memory kind filter: fact / convention / decision / debug / procedural",
+          "description": "Memory kind filter: fact / convention / decision / debug / procedural / pitfall",
           "type": "string"
+        },
+        "memoryClass": {
+          "description": "Only search factual records or semantic memories",
+          "type": "string",
+          "enum": [
+            "fact",
+            "semantic"
+          ]
         },
         "pathPrefix": {
           "description": "Only match files whose relative or absolute path starts with this prefix",
@@ -2935,7 +2943,7 @@
   },
   {
     "name": "memory_save",
-    "description": "Save a cognitive memory across sessions: fact / convention / decision / debug / procedural. Same key+scope creates a supersede chain (old versions stay auditable). Before writing, near-duplicate memories in the same scope are reported as potentialConflicts. Fail-closed: values or reasons containing tokens/secrets are rejected.",
+    "description": "Save a cross-session memory. kind describes use (fact / convention / decision / debug / procedural / pitfall for verified dead-ends and anti-patterns); memoryClass=fact commits to structured SQLite immediately, while memoryClass=semantic stores an insight or pitfall and queues vectorization. Deterministically anchors relative dates at write time, supports notApplicableWhen scope guards and opt-in dedupe=true auto-merging, and rejects fullwidth/CJK/ASCII credentials fail-closed.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2950,11 +2958,23 @@
           "type": "string"
         },
         "kind": {
-          "description": "fact (default), convention, decision, debug or procedural; debug defaults to a 14-day expiry",
+          "description": "fact (default), convention, decision, debug, procedural or pitfall (verified dead-end / anti-pattern with low decay); debug defaults to a 14-day expiry",
           "type": "string"
+        },
+        "memoryClass": {
+          "description": "Memory class: fact commits to SQLite immediately; semantic stores an agent-written insight and queues vector indexing. Defaults to semantic for convention/procedural/pitfall, fact otherwise.",
+          "type": "string",
+          "enum": [
+            "fact",
+            "semantic"
+          ]
         },
         "reason": {
           "description": "Why this memory is useful, at most 200 characters",
+          "type": "string"
+        },
+        "evidence": {
+          "description": "Fact evidence, up to 1000 characters, such as an explicit user statement, source path and line, API result or test result. Never include credentials.",
           "type": "string"
         },
         "ttlDays": {
@@ -2980,6 +3000,18 @@
         "supersedes": {
           "description": "Optional id of an older memory this entry supersedes (same-key active rows are superseded automatically)",
           "type": "string"
+        },
+        "notApplicableWhen": {
+          "description": "Optional boundary condition where this rule or pitfall does NOT apply (max 300 chars)",
+          "type": "string"
+        },
+        "dedupe": {
+          "description": "Optional: when true, auto-merge into an existing active memory in the same scope+kind if lexical similarity >= 0.92",
+          "type": "boolean"
+        },
+        "anchorDates": {
+          "description": "Optional: deterministically annotate relative dates (outside code spans) with (YYYY-MM-DD) anchored to write time (default true)",
+          "type": "boolean"
         }
       },
       "required": [
@@ -2999,11 +3031,16 @@
   },
   {
     "name": "memory_recall",
-    "description": "Read one active cognitive memory across sessions, returning full metadata, ISO expiresAt and an expired flag. includeHistory=true follows the supersede chain and returns old versions.",
+    "description": "Read an active cognitive memory or expand a truncated workspace chunk in full: look up by key+scope or by the id (mem_* / file:*#n) returned from memory_search. toFile=true writes the full content to a local file and returns filePath to preserve prompt prefix cache. includeHistory=true follows the supersede chain.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "key": {
+          "description": "Memory key (optional when id is supplied)",
+          "type": "string"
+        },
+        "id": {
+          "description": "Exact record or chunk id (mem_* or file:*#n) from memory_search for lossless full-text expansion",
           "type": "string"
         },
         "scope": {
@@ -3017,11 +3054,12 @@
         "touch": {
           "description": "When false, do not bump accessCount/lastAccessedAt (default true).",
           "type": "boolean"
+        },
+        "toFile": {
+          "description": "When true, write the full untruncated record/chunk to a local Markdown file and return filePath instead of inlining large text (default false)",
+          "type": "boolean"
         }
       },
-      "required": [
-        "key"
-      ],
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
@@ -3090,8 +3128,16 @@
           "type": "string"
         },
         "kind": {
-          "description": "Kind filter: fact / convention / decision / debug / procedural",
+          "description": "Kind filter: fact / convention / decision / debug / procedural / pitfall",
           "type": "string"
+        },
+        "memoryClass": {
+          "description": "Filter by memory class: fact or semantic",
+          "type": "string",
+          "enum": [
+            "fact",
+            "semantic"
+          ]
         },
         "tag": {
           "description": "Exact tag filter (SQLite JSON1 match)",
@@ -3160,6 +3206,34 @@
     },
     "annotations": {
       "readOnlyHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "memory_vectorize_pending",
+    "description": "Vectorize semantic memories already saved in SQLite. Sends only those saved short memories to the embedding provider. It never reads a session transcript, calls a chat model, or creates/rewrites memories. Local mode leaves the queue pending with a reason. MiniMax embo-01 is used only when DSH_MEMORY_SEMANTIC_EMBED_PROVIDER=minimax is explicitly configured.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "default": 50,
+          "description": "Maximum entries to process, default 50, maximum 100.",
+          "type": "number"
+        },
+        "budgetMs": {
+          "default": 30000,
+          "description": "Processing time budget, default 30000 ms.",
+          "type": "number"
+        }
+      },
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
     },
     "execution": {
       "taskSupport": "forbidden"

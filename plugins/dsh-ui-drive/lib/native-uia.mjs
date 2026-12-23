@@ -1,18 +1,20 @@
 import { spawn } from 'node:child_process'
-import { nativeExecutable } from '../../../lib/native-runtime.mjs'
+import { hasNativeExecutable, nativeExecutable } from '../../../lib/native-runtime.mjs'
 import { envOr } from '../../../lib/env-fallback.mjs'
 import { taskSignal } from '../../../lib/task-context.mjs'
 import { loadControlPolicy } from './control-policy.mjs'
 
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 const EFFECT_ACTIONS = new Set(['click', 'setvalue', 'doubleclick', 'scroll'])
-const READ_ACTIONS = new Set(['state', 'state-live', 'read', 'find', 'windows'])
+const READ_ACTIONS = new Set(['state', 'state-live', 'read', 'find', 'windows', 'waitfor', 'shot'])
 
 export function supportsNativeUia(args) {
-  if (envOr('DSH_UI_BACKEND') !== 'rust') return false
+  const backend = String(envOr('DSH_UI_BACKEND') || '').trim().toLowerCase()
+  if (backend === 'powershell' || backend === 'ps1' || backend === 'legacy') return false
+  if (backend !== 'rust' && (process.platform !== 'win32' || !hasNativeExecutable())) return false
   if (![...READ_ACTIONS, ...EFFECT_ACTIONS].includes(args.action)) return false
   if (EFFECT_ACTIONS.has(args.action) && (envOr('DSH_UI_DENY_RE') || envOr('DSH_UI_ALLOW_LOCKED') || loadControlPolicy().state !== 'unconfigured')) return false
-  if (['match', 'inAid', 'inName', 'waitFor', 'targetRef', 'expectedRect', 'expectedWindowHandle', 'mods', 'keys'].some(key => args[key] != null && args[key] !== '' && args[key] !== false)) return false
+  if (['targetRef', 'expectedRect', 'expectedWindowHandle', 'mods', 'keys'].some(key => args[key] != null && args[key] !== '' && args[key] !== false)) return false
   if (typeof args.value === 'string' && args.value.includes('${cred:')) return false
   return !args.visualFallback && !args.ascii && !args.focus && !args.double && !args.button
 }

@@ -41,18 +41,57 @@ export function detectLanguage(filePath = "", language = "") {
   return (ext && LANGUAGE_BY_EXT.get(ext[0])) || "text";
 }
 
+const LINE_METRICS_CACHE = new WeakMap();
+const ALNUM_LINE_RE = /[\p{L}\p{N}]/u;
+
+function getLineMetrics(lines) {
+  let cached = LINE_METRICS_CACHE.get(lines);
+  if (cached) return cached;
+  const n = lines.length;
+  const prefix = new Int32Array(n + 1);
+  const nextNonBlank = new Int32Array(n + 2);
+  const nextAlnum = new Int32Array(n + 2);
+  for (let i = 0; i < n; i++) {
+    const line = lines[i] || "";
+    prefix[i + 1] = prefix[i] + line.length;
+  }
+  let nb = n + 1;
+  let na = n + 1;
+  nextNonBlank[n + 1] = n + 1;
+  nextAlnum[n + 1] = n + 1;
+  for (let i = n; i >= 1; i--) {
+    const line = lines[i - 1] || "";
+    if (/\S/.test(line)) nb = i;
+    if (/[A-Za-z0-9]/.test(line) || ALNUM_LINE_RE.test(line)) na = i;
+    nextNonBlank[i] = nb;
+    nextAlnum[i] = na;
+  }
+  cached = { prefix, nextNonBlank, nextAlnum };
+  LINE_METRICS_CACHE.set(lines, cached);
+  return cached;
+}
+
 function lineText(lines, start, end) {
   if (start > end) return "";
   return lines.slice(start - 1, end).join("\n");
 }
 
 function rangeLength(lines, start, end) {
-  return lineText(lines, start, end).length;
+  if (start > end) return 0;
+  const { prefix } = getLineMetrics(lines);
+  return (prefix[end] - prefix[start - 1]) + (end - start);
 }
 
 function isBlankRange(lines, start, end) {
-  for (let i = start; i <= end; i++) if (lines[i - 1]?.trim()) return false;
-  return true;
+  if (start > end) return true;
+  const { nextNonBlank } = getLineMetrics(lines);
+  return nextNonBlank[start] > end;
+}
+
+function hasAlnumRange(lines, start, end) {
+  if (start > end) return false;
+  const { nextAlnum } = getLineMetrics(lines);
+  return nextAlnum[start] <= end;
 }
 
 /** 从 [start,end] 末尾向前取不超过 overlap 字符的完整行，返回起始行；无重叠时返回 end+1。 */
@@ -671,7 +710,7 @@ function codeChunks(lines, language, maxChars, overlap) {
   }
   // 纯 `}` / `};` 这类父声明尾部没有检索价值，单独成块只会制造噪声。
   const ranges = mergeSameSymbolSegments(segments)
-    .filter((segment) => /[\p{L}\p{N}]/u.test(lineText(lines, segment.startLine, segment.endLine)));
+    .filter((segment) => hasAlnumRange(lines, segment.startLine, segment.endLine));
   return packRanges(lines, ranges, { maxChars, overlap, overlapAcrossMeta: false });
 }
 

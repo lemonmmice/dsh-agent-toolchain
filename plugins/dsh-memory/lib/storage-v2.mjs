@@ -12,7 +12,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { createVectorStore } from "./vector-backend.mjs";
-import { buildFtsQuery, tokenizeForIndex } from "./tokenizer.mjs";
+import { buildFtsQuery, tokenizeBatch, tokenizeForIndex } from "./tokenizer.mjs";
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite");
@@ -462,6 +462,14 @@ export class MemoryStorageV2 {
     });
     duplicateIds(rows.map((row) => row.id));
 
+    // 单次批量跨边界完成 rel_path + 全部分块的 symbol/heading/text 分词，避免逐块重复切词与重编译 SQL。
+    const batchInputs = [relPath];
+    for (const row of rows) {
+      batchInputs.push(row.symbol_name || "", row.heading_path || "", row.text);
+    }
+    const batchTokens = rows.length > 0 ? tokenizeBatch(batchInputs) : [""];
+    const relPathTokens = batchTokens[0] || "";
+
     this._transaction(() => {
       const oldIds = this.db.prepare("SELECT id FROM chunks WHERE project = ? AND abs_path = ?")
         .all(project, absPath).map((row) => row.id);
@@ -482,14 +490,26 @@ export class MemoryStorageV2 {
           heading_path,language,text,text_length,content_hash,index_version,embed_source,embed_model,indexed_at
         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       `);
-      for (const row of rows) {
+      const insertFts = this.db.prepare(
+        "INSERT INTO chunks_fts(id,project,rel_path,symbol_name,heading_path,tokens) VALUES(?,?,?,?,?,?)",
+      );
+      for (let idx = 0; idx < rows.length; idx++) {
+        const row = rows[idx];
+        const base = 1 + idx * 3;
         insert.run(
           row.id, row.project, row.abs_path, row.rel_path, row.root_dir, row.chunk_index,
           row.start_line, row.end_line, row.symbol_name, row.symbol_kind, row.heading_path,
           row.language, row.text, row.text_length, row.content_hash, row.index_version,
           row.embed_source, row.embed_model, row.indexed_at,
         );
-        this._insertChunkFts(row);
+        insertFts.run(
+          row.id,
+          row.project,
+          relPathTokens,
+          batchTokens[base],
+          batchTokens[base + 1],
+          batchTokens[base + 2],
+        );
       }
     });
 

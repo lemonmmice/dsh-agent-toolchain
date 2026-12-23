@@ -15,6 +15,8 @@
  * SuspendEE→RestartEE 是 GCNoUserData 无独立 payload，只能靠 opcode；GC/Start 等另带 payload data。
  */
 
+import { tryTraceFoldNative } from './native-fold.mjs'
+
 const CLR_GUID = 'e13c0d23-ccbc-4e12-931b-d9cc2eee27e4'
 
 /**
@@ -75,6 +77,19 @@ const hexOrNum = (v) => {
  */
 export function parseClrEvents(xmlText) {
   const text = String(xmlText || '')
+  if (!text) return []
+  const native = tryTraceFoldNative()
+  if (native && typeof native.parseClrEventsNative === 'function') {
+    return native.parseClrEventsNative(text).map((r) => ({
+      timeMs: Number.isFinite(r.timeMs) ? r.timeMs : (r.rawTime ? parseSystemTimeMs(r.rawTime) : NaN),
+      kind: r.kind,
+      task: r.task,
+      opcode: r.opcode,
+      processId: r.processId ?? null,
+      clrInstanceId: r.clrInstanceId ?? null,
+      block: r.block,
+    }))
+  }
   const blocks = text.split(/(?=<Event\b)/).filter((b) => /<Event\b/.test(b))
   const out = []
   for (const b of blocks) {

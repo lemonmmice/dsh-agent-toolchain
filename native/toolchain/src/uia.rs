@@ -38,8 +38,16 @@ pub async fn isolated(args: &Value, cancel: &CancellationToken) -> Result<Value>
 }
 
 fn is_effect(args: &Value) -> bool {
-    !["state", "state-live", "read", "find", "windows"]
-        .contains(&args["action"].as_str().unwrap_or("state"))
+    ![
+        "state",
+        "state-live",
+        "read",
+        "find",
+        "windows",
+        "waitfor",
+        "shot",
+    ]
+    .contains(&args["action"].as_str().unwrap_or("state"))
 }
 
 pub fn worker() -> Result<()> {
@@ -174,6 +182,7 @@ mod windows_backend {
                 for property in [
                     UIA_NamePropertyId,
                     UIA_AutomationIdPropertyId,
+                    UIA_HelpTextPropertyId,
                     UIA_LocalizedControlTypePropertyId,
                     UIA_ControlTypePropertyId,
                     UIA_ProcessIdPropertyId,
@@ -499,6 +508,8 @@ mod windows_backend {
             "read",
             "find",
             "windows",
+            "waitfor",
+            "shot",
             "click",
             "setvalue",
             "pattern",
@@ -517,10 +528,6 @@ mod windows_backend {
             );
         }
         for field in [
-            "match",
-            "inAid",
-            "inName",
-            "waitFor",
             "targetRef",
             "expectedRect",
         ] {
@@ -585,44 +592,81 @@ mod windows_backend {
                 }
             }
             if windows.is_empty() {
-                let condition = automation.CreateTrueCondition()?;
-                let root = automation.GetRootElement()?;
-                let candidates = root.FindAll(TreeScope_Children, &condition)?;
-                for index in 0..candidates.Length()? {
-                    let candidate = candidates.GetElement(index)?;
-                    let pid = candidate.CurrentProcessId()? as u32;
-                    let handle = candidate.CurrentNativeWindowHandle()?;
-                    if !IsWindowVisible(handle).as_bool() {
-                        continue;
+                #[link(name = "user32")]
+                unsafe extern "system" {
+                    fn EnumWindows(
+                        lp_enum_func: unsafe extern "system" fn(HWND, isize) -> i32,
+                        l_param: isize,
+                    ) -> i32;
+                    fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
+                }
+
+                unsafe extern "system" fn collect_visible_hwnds(hwnd: HWND, lparam: isize) -> i32 {
+                    unsafe {
+                        if IsWindowVisible(hwnd).as_bool() && !hwnd.0.is_null() {
+                            let mut pid = 0u32;
+                            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                            let out = &mut *(lparam as *mut Vec<(HWND, u32)>);
+                            out.push((hwnd, pid));
+                        }
+                        1
                     }
+                }
+
+                let mut top_hwnds: Vec<(HWND, u32)> = Vec::with_capacity(64);
+                EnumWindows(
+                    collect_visible_hwnds,
+                    (&mut top_hwnds as *mut Vec<(HWND, u32)>) as isize,
+                );
+                let mut pid_match_cache: std::collections::HashMap<u32, bool> =
+                    std::collections::HashMap::new();
+
+                for (handle, pid) in top_hwnds {
                     if requested_pid.is_some_and(|expected| expected != u64::from(pid)) {
                         continue;
                     }
                     if requested_handle.is_some_and(|expected| expected != handle.0 as i64) {
                         continue;
                     }
-                    if requested_pid.is_none()
-                        && !process_name.is_empty()
-                        && !process_matches(pid, &process_name)
-                    {
-                        continue;
-                    }
-                    if !window_name.is_empty()
-                        && !candidate.CurrentName()?.to_string().contains(&window_name)
-                    {
-                        continue;
-                    }
-                    if !handle.0.is_null() {
-                        if session.windows.borrow().len() >= 32
-                            && let Some(oldest) = session.windows.borrow().keys().next().cloned()
-                        {
-                            session.windows.borrow_mut().remove(&oldest);
+                    if requested_pid.is_none() && !process_name.is_empty() {
+                        let matched = *pid_match_cache
+                            .entry(pid)
+                            .or_insert_with(|| process_matches(pid, &process_name));
+                        if !matched {
+                            continue;
                         }
-                        session
-                            .windows
-                            .borrow_mut()
-                            .insert(handle.0 as i64, candidate.clone());
                     }
+                    if !window_name.is_empty() {
+                        let mut title_buf = [0u16; 512];
+                        let len = GetWindowTextW(handle, title_buf.as_mut_ptr(), title_buf.len() as i32);
+                        let title = if len > 0 {
+                            String::from_utf16_lossy(&title_buf[..len as usize])
+                        } else {
+                            String::new()
+                        };
+                        if !title.contains(&window_name) {
+                            continue;
+                        }
+                    }
+                    let cached = session
+                        .windows
+                        .borrow()
+                        .get(&(handle.0 as i64))
+                        .and_then(|w| w.BuildUpdatedCache(cache).ok());
+                    let Some(candidate) = cached
+                        .or_else(|| automation.ElementFromHandleBuildCache(handle, cache).ok())
+                    else {
+                        continue;
+                    };
+                    if session.windows.borrow().len() >= 32
+                        && let Some(oldest) = session.windows.borrow().keys().next().cloned()
+                    {
+                        session.windows.borrow_mut().remove(&oldest);
+                    }
+                    session
+                        .windows
+                        .borrow_mut()
+                        .insert(handle.0 as i64, candidate.clone());
                     windows.push(candidate);
                 }
             }
@@ -653,6 +697,187 @@ mod windows_backend {
             let window = &windows[0];
             let handle = window.CurrentNativeWindowHandle()?;
             let window_pid = window.CurrentProcessId()? as u32;
+
+            if action == "shot" {
+                let out_path = text(args, "out");
+                let capture_mode = args["captureMode"].as_str().unwrap_or("print");
+                return match crate::screenshot::capture_window_png(
+                    handle.0 as i64,
+                    &out_path,
+                    capture_mode,
+                ) {
+                    Ok(val) => Ok(val),
+                    Err(err) => Ok(json!({
+                        "ok": false,
+                        "notExecuted": true,
+                        "error": err.to_string(),
+                    })),
+                };
+            }
+
+            // Optional in-process waitFor polling before read/effect or as standalone `waitfor` action
+            let wait_spec = if action == "waitfor" {
+                Some(args.clone())
+            } else {
+                args.get("waitFor")
+                    .filter(|v| v.is_object())
+                    .cloned()
+            };
+            let mut waited_ms: u64 = 0;
+            if let Some(ref wspec) = wait_spec {
+                let w_aid = wspec["aid"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| args["aid"].as_str().unwrap_or(""));
+                let w_name = wspec["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| args["name"].as_str().unwrap_or(""));
+                let w_match = wspec["match"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| args["match"].as_str().unwrap_or(""));
+                let w_state = wspec["state"].as_str().unwrap_or("appear");
+                let max_ms = wspec["ms"].as_u64().unwrap_or(5000).clamp(50, 60000);
+                let default_iv = if w_aid.is_empty() && w_name.is_empty() { 250 } else { 100 };
+                let iv_ms = wspec["interval"].as_u64().unwrap_or(default_iv).clamp(50, 5000);
+                let w_re = if !w_match.is_empty() {
+                    match regex::RegexBuilder::new(w_match).case_insensitive(true).build() {
+                        Ok(r) => Some(r),
+                        Err(e) => return Ok(json!({"ok": false, "notExecuted": true, "error": format!("Invalid match regex: {e}")})),
+                    }
+                } else {
+                    None
+                };
+
+                let poll_start = std::time::Instant::now();
+                let mut satisfied_detail: Option<String> = None;
+                let mut satisfied;
+                loop {
+                    let mut cond = automation.ControlViewCondition()?;
+                    for (prop, val) in [(UIA_NamePropertyId, w_name), (UIA_AutomationIdPropertyId, w_aid)] {
+                        if !val.is_empty() {
+                            let pc = automation.CreatePropertyCondition(prop, &VARIANT::from(val))?;
+                            cond = automation.CreateAndCondition(&cond, &pc)?;
+                        }
+                    }
+                    let mut found_el: Option<Value> = None;
+                    if let Ok(list) = window.FindAllBuildCache(TreeScope_Subtree, &cond, cache) {
+                        for idx in 0..list.Length()?.min(5000) {
+                            let Ok(el) = list.GetElement(idx) else { continue };
+                            if el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(true) {
+                                continue;
+                            }
+                            if let Some(ref re) = w_re {
+                                let nm = el.CachedName().map(|s| s.to_string()).unwrap_or_default();
+                                let ht = el.CachedHelpText().map(|s| s.to_string()).unwrap_or_default();
+                                if !re.is_match(&nm) && !re.is_match(&ht) {
+                                    continue;
+                                }
+                            }
+                            if let Ok(desc) = describe(&el) {
+                                found_el = Some(desc);
+                                break;
+                            }
+                        }
+                    }
+                    satisfied = match w_state {
+                        "gone" => found_el.is_none(),
+                        "enabled" => found_el.as_ref().is_some_and(|d| d["enabled"] == true),
+                        "disabled" => found_el.as_ref().is_some_and(|d| d["enabled"] == false),
+                        _ => found_el.is_some(),
+                    };
+                    if satisfied {
+                        satisfied_detail = found_el.as_ref().map(line);
+                        waited_ms = poll_start.elapsed().as_millis() as u64;
+                        break;
+                    }
+                    waited_ms = poll_start.elapsed().as_millis() as u64;
+                    if waited_ms >= max_ms {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(iv_ms.min(max_ms - waited_ms)));
+                }
+                if action == "waitfor" {
+                    if satisfied {
+                        return Ok(json!({
+                            "ok": true,
+                            "action": "waitfor",
+                            "found": true,
+                            "detail": satisfied_detail,
+                            "waitedMs": waited_ms,
+                        }));
+                    }
+                    return Ok(json!({
+                        "ok": false,
+                        "action": "waitfor",
+                        "found": false,
+                        "timeout": true,
+                        "notExecuted": true,
+                        "waitedMs": waited_ms,
+                        "error": format!("waitFor({w_state}) timed out after {waited_ms}ms"),
+                    }));
+                }
+                if !satisfied {
+                    return Ok(json!({
+                        "ok": false,
+                        "timeout": true,
+                        "notExecuted": true,
+                        "waitedMs": waited_ms,
+                        "error": format!("waitFor({w_state}) timed out after {waited_ms}ms"),
+                    }));
+                }
+            }
+
+            let in_aid = text(args, "inAid");
+            let in_name = text(args, "inName");
+            let match_str = text(args, "match");
+            let match_re = if !match_str.is_empty() {
+                match regex::RegexBuilder::new(&match_str).case_insensitive(true).build() {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "notExecuted": true,
+                            "error": format!("Invalid match regex: {e}"),
+                        }));
+                    }
+                }
+            } else {
+                None
+            };
+
+            let search_root: IUIAutomationElement = if !in_aid.is_empty() || !in_name.is_empty() {
+                let mut c_cond = automation.ControlViewCondition()?;
+                for (prop, val) in [
+                    (UIA_AutomationIdPropertyId, in_aid.as_str()),
+                    (UIA_NamePropertyId, in_name.as_str()),
+                ] {
+                    if !val.is_empty() {
+                        let pc = automation.CreatePropertyCondition(prop, &VARIANT::from(val))?;
+                        c_cond = automation.CreateAndCondition(&c_cond, &pc)?;
+                    }
+                }
+                let found_containers = window.FindAllBuildCache(TreeScope_Subtree, &c_cond, cache)?;
+                let mut usable = Vec::new();
+                for idx in 0..found_containers.Length()?.min(256) {
+                    let el = found_containers.GetElement(idx)?;
+                    if !el.CachedIsOffscreen()?.as_bool() {
+                        usable.push(el);
+                    }
+                }
+                if usable.is_empty() {
+                    return Ok(json!({
+                        "ok": false,
+                        "notFound": true,
+                        "notExecuted": true,
+                        "error": "Container control (inAid/inName) not found",
+                    }));
+                }
+                usable.remove(0)
+            } else {
+                window.BuildUpdatedCache(cache)?
+            };
             let focused = automation
                 .GetFocusedElement()
                 .ok()
@@ -674,10 +899,12 @@ mod windows_backend {
             let max = args["max"].as_u64().unwrap_or(100).clamp(1, 1000) as usize;
             let name = text(args, "name");
             let aid = text(args, "aid");
-            let mut stack = vec![window.BuildUpdatedCache(cache)?];
+            let has_container = !in_aid.is_empty() || !in_name.is_empty();
+            let mut stack = vec![search_root.clone()];
             let mut selector_query = false;
-            let selector_key = format!("{}|{}|{}", handle.0 as usize, name, aid);
+            let selector_key = format!("{}|{}|{}|{}|{}", handle.0 as usize, in_aid, in_name, name, aid);
             if (!name.is_empty() || !aid.is_empty())
+                && match_re.is_none()
                 && (action == "find" || is_effect(args))
                 && let Some(target) = session.targets.borrow().get(&selector_key).cloned()
                 && let Ok(updated) = target.BuildUpdatedCache(cache)
@@ -701,7 +928,7 @@ mod windows_backend {
                         selector = automation.CreateAndCondition(&selector, &condition)?;
                     }
                 }
-                if let Ok(selected) = window.FindAllBuildCache(TreeScope_Subtree, &selector, cache)
+                if let Ok(selected) = search_root.FindAllBuildCache(TreeScope_Subtree, &selector, cache)
                 {
                     stack.clear();
                     for index in (0..selected.Length()?.min(10001)).rev() {
@@ -742,6 +969,13 @@ mod windows_backend {
                 }
                 if !name.is_empty() && element.CachedName()? != name {
                     continue;
+                }
+                if let Some(ref re) = match_re {
+                    let nm = element.CachedName().map(|s| s.to_string()).unwrap_or_default();
+                    let ht = element.CachedHelpText().map(|s| s.to_string()).unwrap_or_default();
+                    if !re.is_match(&nm) && !re.is_match(&ht) {
+                        continue;
+                    }
                 }
                 match describe(&element) {
                     Ok(row) => {
@@ -785,8 +1019,8 @@ mod windows_backend {
             if action == "find" {
                 return Ok(
                     json!({"ok": true, "action": action, "found": !matches.is_empty(), "count": matches.len(),
-                    "detail": lines.first(), "truncated": truncated, "skipped": skipped, "scanned": scanned,
-                    "scannedScope": if selector_query { "selector matches" } else { "control tree" }}),
+                    "detail": lines.first(), "waitedMs": waited_ms, "truncated": truncated, "skipped": skipped, "scanned": scanned,
+                    "scannedScope": if has_container { "container subtree" } else if selector_query { "selector matches" } else { "control tree" }}),
                 );
             }
             if !is_effect(args) {
@@ -796,11 +1030,12 @@ mod windows_backend {
                     "focusedWindow": null, "secretFocused": secret_focused,
                     "count": rows.len(), "lines": lines, "controls": rows, "scanned": scanned, "skipped": skipped,
                     "truncated": truncated, "maxApplied": max, "returned": matches.len(), "narrowed": true,
-                    "scope": if selector_query { "UIA selector matches in one visible window" } else { "UIA control view of one visible window" },
-                    "scannedScope": if selector_query { "selector matches" } else { "control tree" }, "physicalPixels": true}),
+                    "waitedMs": waited_ms,
+                    "scope": if has_container { "UIA container subtree in one visible window" } else if selector_query { "UIA selector matches in one visible window" } else { "UIA control view of one visible window" },
+                    "scannedScope": if has_container { "container subtree" } else if selector_query { "selector matches" } else { "control tree" }, "physicalPixels": true}),
                 );
             }
-            if name.is_empty() && aid.is_empty() {
+            if name.is_empty() && aid.is_empty() && match_re.is_none() {
                 return Ok(
                     json!({"ok": false, "notExecuted": true, "error": "An exact name or AutomationId is required"}),
                 );

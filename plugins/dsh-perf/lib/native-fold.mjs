@@ -2,6 +2,20 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
 const require = createRequire(import.meta.url)
+let NativeMod
+let NativeTried = false
+
+export function tryTraceFoldNative() {
+  if (process.env.DSH_PERF_DISABLE_NATIVE_XML === '1') return null
+  if (NativeTried) return NativeMod
+  NativeTried = true
+  const file = process.env.DSH_TRACE_FOLD_NATIVE || fileURLToPath(new URL(
+    `../bin/${process.platform}-${process.arch}/trace-fold.node`, import.meta.url))
+  try { NativeMod = require(file) }
+  catch { NativeMod = null }
+  return NativeMod
+}
+
 let Reader
 export function openTrace(path) {
   if (!Reader) {

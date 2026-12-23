@@ -1,7 +1,32 @@
 import { createReadStream } from 'node:fs'
-import { parseClrEvents } from './clr-events.mjs'
+import { parseClrEvents, parseSystemTimeMs } from './clr-events.mjs'
+import { tryTraceFoldNative } from './native-fold.mjs'
 
 export async function readClrEvents(xmlPath, { pid = null, maxBytes, maxEventBytes = 4 * 1024 * 1024, maxEvents = 1000000, maxRetainedBytes = 64 * 1024 * 1024 } = {}) {
+  const native = tryTraceFoldNative()
+  if (native && typeof native.readClrEventsFileNative === 'function') {
+    const out = await native.readClrEventsFileNative(
+      String(xmlPath),
+      pid == null ? null : Number(pid),
+      Number.isFinite(maxBytes) ? Number(maxBytes) : null,
+      maxEventBytes,
+      maxEvents,
+      maxRetainedBytes,
+    )
+    return {
+      events: out.events.map((r) => ({
+        timeMs: Number.isFinite(r.timeMs) ? r.timeMs : (r.rawTime ? parseSystemTimeMs(r.rawTime) : NaN),
+        kind: r.kind,
+        task: r.task,
+        opcode: r.opcode,
+        processId: r.processId ?? null,
+        clrInstanceId: r.clrInstanceId ?? null,
+        block: r.block,
+      })),
+      originalParsedEvents: out.originalParsedEvents,
+      availableProcessIds: out.availableProcessIds,
+    }
+  }
   const events = []
   const processIds = new Set()
   let originalParsedEvents = 0

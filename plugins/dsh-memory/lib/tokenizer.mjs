@@ -9,11 +9,37 @@
 //   AND/OR/NOT/NEAR 与 `- : * ( ) ^` 等查询语法字符。
 //
 // 所有切词都是确定性的，不联网、不依赖第三方库。
+// 当原生模块 `memory-store.node` 暴露了 Rust 批处理分词与集合相似度算子时自动走
+// 原生快路径（零正则动态编译、零 V8 Set 哈希开销），不可用时无缝退回纯 JS 实现。
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+let _nativeChecked = false;
+let _nativeText = null;
+function nativeText() {
+  if (process.env.DSH_MEMORY_DISABLE_NATIVE_TEXT === "1") return null;
+  if (_nativeChecked) return _nativeText;
+  _nativeChecked = true;
+  try {
+    const file = process.env.DSH_MEMORY_STORE_NATIVE || fileURLToPath(
+      new URL(`../bin/${process.platform}-${process.arch}/memory-store.node`, import.meta.url),
+    );
+    const mod = require(file);
+    if (typeof mod?.tokenizeForIndexNative === "function") {
+      _nativeText = mod;
+    }
+  } catch {
+    _nativeText = null;
+  }
+  return _nativeText;
+}
 
 const CJK_SOURCE = "\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff";
 const CJK_RE = new RegExp("[" + CJK_SOURCE + "]");
 const CJK_RUN_RE = new RegExp("[" + CJK_SOURCE + "]+", "g");
 const WORD_RE = /[A-Za-z0-9_$]+(?:[.\/\\:@#-]+[A-Za-z0-9_$]+)*/g;
+const COMBINED_TOKEN_RE = new RegExp(CJK_RUN_RE.source + "|" + WORD_RE.source, "g");
 
 // 防御恶意超长输入：BM25 需要词频，但不需要无限内存。超过上限的尾部不参与
 // 索引/查询；这是确定性的截断，不会改变正常文档的 token。
@@ -70,8 +96,8 @@ function collectTokens(text) {
     out.push(token.toLowerCase());
   };
 
-  // 用一条正则同时扫描 CJK 段和代码段，保证 token 的先后顺序接近原文。
-  const pieces = source.match(new RegExp(CJK_RUN_RE.source + "|" + WORD_RE.source, "g")) || [];
+  // 用一条预编译正则同时扫描 CJK 段和代码段，保证 token 的先后顺序接近原文。
+  const pieces = source.match(COMBINED_TOKEN_RE) || [];
   for (const piece of pieces) {
     if (truncated) break;
     if (CJK_RE.test(piece)) {
@@ -96,7 +122,20 @@ function collectTokens(text) {
  * `memories_fts.*_tokens` 的列值。
  */
 export function tokenizeForIndex(text) {
+  const native = nativeText();
+  if (native) return native.tokenizeForIndexNative(String(text ?? ""));
   return collectTokens(text).join(" ");
+}
+
+/** 批量索引分词：一次跨 N-API 边界完成整批字段分词，显著降低建库开销。 */
+export function tokenizeBatch(texts = []) {
+  const list = Array.isArray(texts) ? texts.map((t) => String(t ?? "")) : [];
+  if (list.length === 0) return [];
+  const native = nativeText();
+  if (native && typeof native.tokenizeBatchNative === "function") {
+    return native.tokenizeBatchNative(list);
+  }
+  return list.map((t) => collectTokens(t).join(" "));
 }
 
 /**
@@ -122,7 +161,7 @@ function collectQueryTokens(text) {
     out.push(lowered);
   };
 
-  const pieces = source.match(new RegExp(CJK_RUN_RE.source + "|" + WORD_RE.source, "g")) || [];
+  const pieces = source.match(COMBINED_TOKEN_RE) || [];
   for (const piece of pieces) {
     if (CJK_RE.test(piece)) {
       const chars = [...piece];
@@ -156,6 +195,10 @@ export function buildFtsQuery(rawQuery, { mode = "or", maxTerms = 24 } = {}) {
   const cap = Number.isFinite(Number(maxTerms))
     ? Math.max(1, Math.min(64, Math.trunc(Number(maxTerms))))
     : 24;
+  const native = nativeText();
+  if (native && typeof native.buildFtsQueryNative === "function") {
+    return native.buildFtsQueryNative(String(rawQuery ?? ""), mode === "and", cap) ?? null;
+  }
   const terms = collectQueryTokens(rawQuery).slice(0, cap);
   if (terms.length === 0) return null;
   const quoted = [];
@@ -204,7 +247,54 @@ export function estimateTokens(text) {
   return Math.ceil(cjk * 1.5 + other / 3.8);
 }
 
+class FastTokenSet {
+  constructor(source, hashes) {
+    this._source = source;
+    this._h = hashes;
+    this.size = hashes.length;
+    this._set = null;
+  }
+  _ensureSet() {
+    if (!this._set) this._set = new Set(collectTokens(this._source));
+    return this._set;
+  }
+  has(value) { return this._ensureSet().has(value); }
+  values() { return this._ensureSet().values(); }
+  keys() { return this._ensureSet().keys(); }
+  entries() { return this._ensureSet().entries(); }
+  forEach(cb, thisArg) { this._ensureSet().forEach(cb, thisArg); }
+  [Symbol.iterator]() { return this._ensureSet()[Symbol.iterator](); }
+}
+
 /** 供轻量 lexical 相似度 / 去重 / 冲突检测复用的 token 集合。 */
 export function tokenSet(text) {
-  return new Set(collectTokens(text));
+  const source = String(text ?? "");
+  const native = nativeText();
+  if (native && typeof native.tokenHashesF64Native === "function") {
+    return new FastTokenSet(source, native.tokenHashesF64Native(source));
+  }
+  return new Set(collectTokens(source));
+}
+
+/**
+ * 原生批量 1-vs-N 精确词法 Jaccard 相似度（内部以无碰撞字符串驻留 u32 有序表计算）；
+ * 原生模块不可用时返回 null，由上层走 JS 回退。
+ */
+export function lexicalSimilaritiesNative(queryText, candidateTexts) {
+  const native = nativeText();
+  if (!native || typeof native.lexicalSimilaritiesNative !== "function") return null;
+  return native.lexicalSimilaritiesNative(
+    String(queryText ?? ""),
+    candidateTexts.map((t) => String(t ?? "")),
+  );
+}
+
+/**
+ * 原生 O(N²) 近似重复对扫描（供 consolidateMemories 单次跨边界完成分组去重）；
+ * 原生模块不可用时返回 null，由上层走 JS 回退。
+ */
+export function consolidateDuplicatesNative(texts, classes, preclaimed, threshold) {
+  const native = nativeText();
+  if (!native || typeof native.consolidateDuplicatesNative !== "function") return null;
+  return native.consolidateDuplicatesNative(texts, classes, preclaimed, threshold);
 }

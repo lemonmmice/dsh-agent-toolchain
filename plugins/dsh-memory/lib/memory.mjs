@@ -27,7 +27,13 @@ import {
   tokenSetSimilarity,
   applyDiversityAndCap,
 } from "./ranker.mjs";
-import { estimateTokens, looksLikeCodeQuery, tokenSet } from "./tokenizer.mjs";
+import {
+  estimateTokens,
+  looksLikeCodeQuery,
+  tokenSet,
+  consolidateDuplicatesNative,
+  lexicalSimilaritiesNative,
+} from "./tokenizer.mjs";
 import { envOr } from "../../../lib/env-fallback.mjs";
 import { buildProducer } from "../../../lib/failure-provenance.mjs";
 import { createWorkerService } from "../../../lib/worker-service.mjs";
@@ -255,12 +261,24 @@ export function findDedupeTarget(storage, {
     limit: 200,
     now,
   });
-  let best = null;
-  let bestSim = -1;
+  const eligible = [];
+  const candidateNorms = [];
   for (const row of rows) {
     if (!row || row.key === currentKey) continue;
-    const candidateNorm = String(row.value ?? "").replace(/\s+/g, " ").trim();
-    const sim = candidateNorm === normalizedTarget ? 1.0 : lexicalSimilarity(normalizedTarget, candidateNorm);
+    eligible.push(row);
+    candidateNorms.push(String(row.value ?? "").replace(/\s+/g, " ").trim());
+  }
+  const nativeSims = eligible.length > 1
+    ? lexicalSimilaritiesNative(normalizedTarget, candidateNorms)
+    : null;
+  let best = null;
+  let bestSim = -1;
+  for (let idx = 0; idx < eligible.length; idx++) {
+    const row = eligible[idx];
+    const candidateNorm = candidateNorms[idx];
+    const sim = candidateNorm === normalizedTarget
+      ? 1.0
+      : (nativeSims ? nativeSims[idx] : lexicalSimilarity(normalizedTarget, candidateNorm));
     if (sim < minSim) continue;
     if (
       sim > bestSim + 1e-9
@@ -551,7 +569,30 @@ export function consolidateMemories(storage, {
   );
   for (const group of byScope.values()) {
     const ordered = [...group].sort(better);
-    // 预先分词：近似重复是 O(n²) 对比较，逐对重新 tokenSet 会白白放大常数。
+    const nativePairs = ordered.length >= 2
+      ? consolidateDuplicatesNative(
+          ordered.map((memory) => String(memory.value ?? "")),
+          ordered.map((memory) => String(memory.memoryClass ?? "fact")),
+          ordered.map((memory) => claimed.has(memory.id)),
+          threshold,
+        )
+      : null;
+    if (nativePairs) {
+      for (const pair of nativePairs) {
+        const winner = ordered[pair.winnerIndex];
+        const loser = ordered[pair.loserIndex];
+        duplicatesToMerge.push({
+          id: loser.id,
+          key: loser.key,
+          scope: loser.scope,
+          supersededById: winner.id,
+          supersededByKey: winner.key,
+          similarity: +pair.similarity.toFixed(4),
+        });
+      }
+      continue;
+    }
+    // 纯 JS 回退路径：预先分词避免 O(n²) 重复 tokenSet。
     const tokens = new Map(group.map((memory) => [memory.id, tokenSet(memory.value)]));
     const assigned = new Set(claimed);
     for (let i = 0; i < ordered.length; i++) {

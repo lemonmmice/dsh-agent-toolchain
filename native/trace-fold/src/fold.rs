@@ -62,12 +62,61 @@ pub fn bigint(s: &str) -> Option<BigInt> {
     s.parse().ok()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Addr {
+    U64(u64),
+    Big(BigInt),
+}
+
+impl Addr {
+    fn to_big(&self) -> BigInt {
+        match self {
+            Self::U64(v) => BigInt::from(*v),
+            Self::Big(b) => b.clone(),
+        }
+    }
+}
+
+impl PartialOrd for Addr {
+    fn partial_cmp(&self, other: &Self) -> Option< std::cmp::Ordering > {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Addr {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::U64(a), Self::U64(b)) => a.cmp(b),
+            _ => self.to_big().cmp(&other.to_big()),
+        }
+    }
+}
+
+pub fn parse_addr(s: &str) -> Option<Addr> {
+    let trimmed = js_trim(s);
+    if trimmed.is_empty() {
+        return Some(Addr::U64(0));
+    }
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        if !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return u64::from_str_radix(hex, 16).ok().map(Addr::U64);
+        }
+    } else if !trimmed.starts_with(['+', '-'])
+        && trimmed.len() <= 19
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+    {
+        return trimmed.parse::<u64>().ok().map(Addr::U64);
+    }
+    bigint(trimmed).map(Addr::Big)
+}
+
 pub struct Method {
-    pub start: BigInt,
-    pub end: BigInt,
+    pub start: Addr,
+    pub end: Addr,
     pub name: String,
 }
-pub fn lookup(methods: &[Method], address: &BigInt) -> Option<String> {
+pub fn lookup(methods: &[Method], address: &Addr) -> Option<String> {
     let (mut lo, mut hi) = (0, methods.len());
     while lo < hi {
         // Same inclusive midpoint as the original JS lookup, including its
@@ -289,7 +338,7 @@ impl Folder {
                     && unknown(&frame.label)
                 {
                     self.output.attempted += 1;
-                    resolved = bigint(&frame.address).and_then(|addr| lookup(methods, &addr));
+                    resolved = parse_addr(&frame.address).and_then(|addr| lookup(methods, &addr));
                     if resolved.is_some() {
                         self.output.resolved += 1;
                     }

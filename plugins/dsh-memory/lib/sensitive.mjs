@@ -133,15 +133,29 @@ export const PATTERNS = [
 export function findSensitive(text) {
   const s = String(text ?? "");
   if (!s) return [];
+  const hasUnderscore = s.includes("_") || s.includes("＿");
+  const hasHyphen = s.includes("-") || s.includes("－");
+  const hasColon = s.includes(":") || s.includes("：");
+  const hasColonOrEq = hasColon || s.includes("=") || s.includes("＝");
+  const hasDot = s.includes(".") || s.includes("．");
   const hits = [];
   for (const p of PATTERNS) {
-    const flags = p.re.flags.includes("g") ? p.re.flags : p.re.flags + "g";
-    const regex = new RegExp(p.re.source, flags);
-    const matches = [...s.matchAll(regex)]
-      .map((m) => m[0])
-      .filter((m) => (typeof p.filter === "function" ? p.filter(m) : true));
-    if (matches.length > 0) {
-      hits.push({ name: p.name, sample: matches[0].slice(0, 40) });
+    if ((p.name === "github-token" || p.name === "github-fine-grained-pat") && !hasUnderscore) continue;
+    if (p.name === "openai-style-key" && !hasHyphen) continue;
+    if (p.name === "x-access-token" && !hasColon) continue;
+    if (p.name === "private-key-block" && !s.includes("-----BEGIN ")) continue;
+    if (p.name === "jwt-token" && !hasDot) continue;
+    if (p.name === "uri-credentials" && !s.includes("://")) continue;
+    if (p.name === "cjk-labeled-secret" && (!hasColonOrEq || !/[密口パ]/.test(s))) continue;
+    p.re.lastIndex = 0;
+    let match;
+    while ((match = p.re.exec(s)) !== null) {
+      const val = match[0];
+      if (typeof p.filter !== "function" || p.filter(val)) {
+        hits.push({ name: p.name, sample: val.slice(0, 40) });
+        break;
+      }
+      if (val.length === 0) p.re.lastIndex++;
     }
   }
   return hits;
@@ -159,9 +173,8 @@ export function redactSensitive(text) {
   if (!s) return s;
   let out = s;
   for (const p of PATTERNS) {
-    const flags = p.re.flags.includes("g") ? p.re.flags : p.re.flags + "g";
-    const regex = new RegExp(p.re.source, flags);
-    out = out.replace(regex, (match) => {
+    p.re.lastIndex = 0;
+    out = out.replace(p.re, (match) => {
       if (typeof p.filter === "function" && !p.filter(match)) return match;
       return `[已脱敏:${p.name}]`;
     });

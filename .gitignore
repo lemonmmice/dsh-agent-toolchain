@@ -29,4 +29,5 @@ last.json
 /plugins/dsh-perf/bin/
 /native/toolchain/target/
 /mcp/bin/
+/plugins/dsh-ui-drive/bin/
 /tools/heaproots/publish-x86/

@@ -1,9 +1,10 @@
 pub mod compact;
 pub mod store;
+pub mod text;
 
 #[cfg(feature = "addon")]
 mod addon {
-    use crate::{compact, store};
+    use crate::{compact, store, text};
     use napi_derive::napi;
 
     #[napi(object)]
@@ -197,7 +198,7 @@ mod addon {
             dim: u32,
         ) -> napi::Result<u32> {
             self.inner
-                .upsert_batch(ids, &flat_vectors.to_vec(), dim as usize)
+                .upsert_batch(ids, flat_vectors.as_ref(), dim as usize)
                 .map(|n| n as u32)
                 .map_err(error)
         }
@@ -224,7 +225,7 @@ mod addon {
             dim: u32,
         ) -> napi::Result<u32> {
             self.inner
-                .replace_prefix(&prefix, ids, &flat_vectors.to_vec(), dim as usize)
+                .replace_prefix(&prefix, ids, flat_vectors.as_ref(), dim as usize)
                 .map(|n| n as u32)
                 .map_err(error)
         }
@@ -260,7 +261,7 @@ mod addon {
             let hits = self
                 .inner
                 .search(
-                    &query.to_vec(),
+                    query.as_ref(),
                     k as usize,
                     allowed_ids.as_deref(),
                     mmr_lambda,
@@ -302,5 +303,61 @@ mod addon {
         pub fn discard(&mut self) {
             self.inner.discard();
         }
+    }
+
+    #[napi(object)]
+    pub struct DuplicatePair {
+        pub winner_index: u32,
+        pub loser_index: u32,
+        pub similarity: f64,
+    }
+
+    #[napi]
+    pub fn tokenize_for_index_native(input: String) -> String {
+        text::tokenize_for_index(&input)
+    }
+
+    #[napi]
+    pub fn tokenize_batch_native(inputs: Vec<String>) -> Vec<String> {
+        text::tokenize_batch(&inputs)
+    }
+
+    #[napi]
+    pub fn build_fts_query_native(
+        raw_query: String,
+        mode_and: bool,
+        max_terms: u32,
+    ) -> Option<String> {
+        text::build_fts_query(&raw_query, mode_and, max_terms as usize)
+    }
+
+    #[napi]
+    pub fn token_hashes_f64_native(input: String) -> napi::bindgen_prelude::Float64Array {
+        napi::bindgen_prelude::Float64Array::new(text::token_hashes_f64(&input))
+    }
+
+    #[napi]
+    pub fn consolidate_duplicates_native(
+        texts: Vec<String>,
+        classes: Vec<String>,
+        preclaimed: Vec<bool>,
+        threshold: f64,
+    ) -> Vec<DuplicatePair> {
+        text::consolidate_duplicates(&texts, &classes, &preclaimed, threshold)
+            .into_iter()
+            .map(|p| DuplicatePair {
+                winner_index: p.winner_index,
+                loser_index: p.loser_index,
+                similarity: p.similarity,
+            })
+            .collect()
+    }
+
+    #[napi]
+    pub fn lexical_similarities_native(
+        query: String,
+        candidates: Vec<String>,
+    ) -> napi::bindgen_prelude::Float64Array {
+        napi::bindgen_prelude::Float64Array::new(text::lexical_similarities(&query, &candidates))
     }
 }
