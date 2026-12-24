@@ -8,6 +8,8 @@ Compatibility: see [docs/compatibility.md](./docs/compatibility.md).
 
 ## [Unreleased]
 
+## [dsh-memory-v1.4.0] — 2026-12-24
+
 ### Added
 
 - **`@dsh-agent-toolchain/dsh-memory@1.4.0`** — distills four pure-Node, zero-dependency capabilities from `basic-memory` v1.0 and `graphiti` core 1.0.1 while immunizing against real production temporal edge cases:

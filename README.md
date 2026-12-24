@@ -15,7 +15,7 @@
 >
 > `dsh plugin --profile web add @dsh-agent-toolchain/dsh-memory`
 >
-> [安装说明](./plugins/dsh-memory/README.md) · [下载 Windows x64 v1.1.0](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.1.0/dsh-memory-1.1.0-win32-x64.tgz) · 默认纯本地 FTS5，支持本机 Ollama 零外发向量检索，可选 Qdrant 后端。
+> [安装说明](./plugins/dsh-memory/README.md) · [下载 Windows x64 v1.4.0](https://github.com/lemonmmice/dsh-agent-toolchain/releases/download/dsh-memory-v1.4.0/dsh-memory-1.4.0-win32-x64.tgz) · 默认纯本地 FTS5，支持本机 Ollama 零外发向量检索，可选 Qdrant 后端。
 
 [![dsh-memory 真实双会话效果演示：3 天前修复写入超时 Bug 并存入本地 SQLite；3 天后在全新会话和独立目录中，AI 无需提醒自主召回根因与实测证据，直接抓出新代码的同类隐患。](./plugins/dsh-memory/demo-real-session.gif)](./plugins/dsh-memory/README.md)
 
