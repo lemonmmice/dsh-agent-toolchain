@@ -8,6 +8,14 @@ Compatibility: see [docs/compatibility.md](./docs/compatibility.md).
 
 ## [Unreleased]
 
+### Added
+
+- **`@dsh-agent-toolchain/dsh-memory@1.4.0`** — distills four pure-Node, zero-dependency capabilities from `basic-memory` v1.0 and `graphiti` core 1.0.1 while immunizing against real production temporal edge cases:
+  - **Section & Line-Range Recall Slicing (`section-slice.mjs`)**: `memory_recall` gains `section`, `lines` (`"10-50"`, `"50-"`), and `maxTokens` with continuation cursors (`hasMore`, `nextStartLine`, `continueHint`), code-fence immunity, literal `/` heading priority (`"CI/CD"` vs `"Parent/Child"`), `[N]` duplicate heading disambiguation, and SQLite chunk reconstruction fallback when workspace files move.
+  - **Bi-Temporal Validity & Soft-Deadline Guardrails (`temporal-guard.mjs`)**: wires `validFrom` / `validTo` end-to-end on `memory_save`, keeps future `validTo > now` active, clamps `old.valid_to = min(old.valid_to, closeAt)` monotonically on supersede/archive (`#2012`), discounts future `validFrom > now` rules (`0.75x`, `[⏳待生效]`), and prevents soft task/milestone deadlines (`"by the end of Q3"`, `"周五前完成"`) from triggering accidental `ttlDays` self-expiry (`#2366`).
+  - **Complete 4-Hint MCP `ToolAnnotations` & Schema-Generated `SYNOPSIS` Manuals**: emits explicit boolean `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` across all 72 registered tools (enforced by `scripts/check.mjs`), plus `/memory man [tool]` auto-generated from `lib/tool-registry.mjs`.
+  - **Read-Only `memory://` MCP Resources**: registers `memory://status`, `memory://man`, `memory://man/{tool}`, `memory://context/{scope}`, `memory://export/{scope}`, and `memory://item/{scope}/{key}` on `mcp/server.mjs` with read-side credential redaction.
+
 ## [0.4.0] — 2026-12-23
 
 ### Added

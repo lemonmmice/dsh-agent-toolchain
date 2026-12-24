@@ -1,7 +1,7 @@
 {
   "name": "@dsh-agent-toolchain/dsh-memory",
   "description": "Local-first long-term memory for DSH agents with structured facts, semantic memories, and hybrid workspace search.",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "type": "module",
   "main": "index.js",
   "files": [

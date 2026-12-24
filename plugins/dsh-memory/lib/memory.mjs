@@ -20,6 +20,12 @@ import { EmbedProvider } from "./embed-provider.mjs";
 import { findSensitive, redactSensitive } from "./sensitive.mjs";
 import { stripLoneSurrogates, truncateSafe } from "./prompt-safety.mjs";
 import { anchorRelativeDates } from "./reldate.mjs";
+import { sliceTextWithCursor } from "./section-slice.mjs";
+import {
+  parseTemporalPoint,
+  evaluateTemporalValidity,
+  guardSoftDeadlineTtl,
+} from "./temporal-guard.mjs";
 import {
   rrfFuse,
   cognitiveActivation,
@@ -106,17 +112,32 @@ function isoOrNull(ms) {
  */
 export function decorateMemory(memory, now = Date.now()) {
   if (!memory) return null;
-  // storage 里的 expiresAt 是毫秒；如果调用方传进来的已经是 ISO 字符串（例如
-  // 装饰过的对象再次装饰），也要解析而不是 Number(ISO) → NaN。
-  const rawExpiry = memory.expiresAt;
-  const expiresAtMs = rawExpiry == null || rawExpiry === ""
-    ? null
-    : (typeof rawExpiry === "string" ? Date.parse(rawExpiry) : Number(rawExpiry));
+  // storage 里的 expiresAt / validFrom / validTo 是毫秒；如果调用方传进来的已经是 ISO 字符串
+  // （例如装饰过的对象再次装饰），也要解析而不是 Number(ISO) → NaN。
+  const parseTs = (raw) => (
+    raw == null || raw === ""
+      ? null
+      : (typeof raw === "string" ? Date.parse(raw) : Number(raw))
+  );
+  const expiresAtMs = parseTs(memory.expiresAtMs ?? memory.expiresAt);
+  const validFromMs = parseTs(memory.validFromMs ?? memory.validFrom);
+  const validToMs = parseTs(memory.validToMs ?? memory.validTo);
+  const temporal = evaluateTemporalValidity({
+    validFromMs,
+    validToMs,
+    expiresAtMs,
+    nowMs: now,
+  });
   const decorated = {
     ...memory,
     expiresAt: isoOrNull(expiresAtMs),
     expiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : null,
-    expired: Number.isFinite(expiresAtMs) && expiresAtMs <= now,
+    validFrom: isoOrNull(validFromMs),
+    validFromMs: Number.isFinite(validFromMs) ? validFromMs : null,
+    validTo: isoOrNull(validToMs),
+    validToMs: Number.isFinite(validToMs) ? validToMs : null,
+    expired: temporal.expired,
+    ...(temporal.notYetEffective ? { notYetEffective: true } : {}),
   };
   if (Array.isArray(memory.history)) {
     decorated.history = memory.history.map((row) => decorateMemory(row, now));
@@ -435,6 +456,12 @@ export function assembleWorkingMemory(storage, {
       : null;
     const condNorm = safeNotApplicable ? safeNotApplicable.replace(/\s+/g, " ").trim().toLowerCase() : "";
     const excludedByQuery = Boolean(condNorm.length >= 4 && normalizedQueryForCond && normalizedQueryForCond.includes(condNorm));
+    const temporal = evaluateTemporalValidity({
+      validFromMs: memory.validFrom,
+      validToMs: memory.validTo,
+      expiresAtMs: memory.expiresAt,
+      nowMs: current,
+    });
     const item = {
       id: memory.id,
       scope: memory.scope,
@@ -445,11 +472,14 @@ export function assembleWorkingMemory(storage, {
       evidence: safeEvidence,
       ...(safeNotApplicable ? { notApplicableWhen: safeNotApplicable } : {}),
       ...(excludedByQuery ? { conditionMatchedInQuery: true } : {}),
+      ...(temporal.notYetEffective ? { notYetEffective: true } : {}),
       pinned: memory.pinned === true,
       importance: memory.importance,
       confidence: memory.confidence,
       tags: memory.tags,
       expiresAt: isoOrNull(memory.expiresAt),
+      validFrom: isoOrNull(memory.validFrom),
+      validTo: isoOrNull(memory.validTo),
       activation: +activation.activation.toFixed(4),
       tier,
     };
@@ -465,7 +495,15 @@ export function assembleWorkingMemory(storage, {
       ? truncateSafe(redactSensitive(String(prior.value ?? "").replace(/\s+/g, " ").trim()), 60)
       : "";
     const kindBadge = item.kind === "pitfall" ? "⛔ pitfall/避坑" : item.kind;
+    const pendingBadge = temporal.notYetEffective && item.validFrom
+      ? ` [⏳待生效：${item.validFrom.slice(0, 10)}]`
+      : "";
+    const validUntilBadge = !temporal.expired && item.validTo
+      ? ` [有效期至：${item.validTo.slice(0, 10)}]`
+      : "";
     const line = `- [${item.memoryClass || "fact"}] (${kindBadge}) ${item.key}: ${truncateSafe(compact, 300)}`
+      + pendingBadge
+      + validUntilBadge
       + (safeNotApplicable ? ` [不适用条件：${truncateSafe(safeNotApplicable.replace(/\s+/g, " "), 100)}${excludedByQuery ? " ⚠当前查询命中此排除条件" : ""}]` : "")
       + (evidence ? ` 证据：${truncateSafe(evidence.replace(/\s+/g, " "), 100)}` : "")
       + (priorSnippet && priorSnippet !== truncateSafe(compact, 60) ? ` （已取代旧版：${priorSnippet}${String(prior.value ?? "").length > 60 ? "…" : ""}）` : "");
@@ -540,11 +578,18 @@ export function consolidateMemories(storage, {
 
   const expiredToArchive = [];
   for (const memory of rows) {
-    // ⚠ Number(null) === 0，必须先判 null/空串；否则"永不过期"会被当成 1970 年过期。
-    if (memory.expiresAt == null || memory.expiresAt === "") continue;
-    const expiresAt = Number(memory.expiresAt);
-    if (!Number.isFinite(expiresAt) || expiresAt > current) continue;
-    const expiredDays = (current - expiresAt) / 86_400_000;
+    // ⚠ Number(null) === 0，必须先判 null/空串；同时兼容 expiresAt 与双时态 validTo（Graphiti #2012：未来 validTo > current 绝不归档）。
+    const candidates = [];
+    if (memory.expiresAt != null && memory.expiresAt !== "" && Number.isFinite(Number(memory.expiresAt))) {
+      candidates.push(Number(memory.expiresAt));
+    }
+    if (memory.validTo != null && memory.validTo !== "" && Number.isFinite(Number(memory.validTo))) {
+      candidates.push(Number(memory.validTo));
+    }
+    if (candidates.length === 0) continue;
+    const effectiveEnd = Math.min(...candidates);
+    if (!Number.isFinite(effectiveEnd) || effectiveEnd > current) continue;
+    const expiredDays = (current - effectiveEnd) / 86_400_000;
     if (expiredDays < pruneDays) continue;
     expiredToArchive.push({
       id: memory.id,
@@ -665,6 +710,214 @@ export function consolidateMemories(storage, {
     archived: applied.length,
     applied,
   };
+}
+
+/**
+ * 当已索引的工作区原文件在磁盘上已被移除时，用 SQLite 分块的 1-based [startLine..endLine] 无重叠重建文件行序列。
+ */
+function reconstructFileFromChunks(chunks) {
+  if (!Array.isArray(chunks) || chunks.length === 0) return { text: "", baseStartLine: 1 };
+  if (chunks.length === 1) {
+    return {
+      text: String(chunks[0].text ?? ""),
+      baseStartLine: Number.isFinite(Number(chunks[0].startLine)) && Number(chunks[0].startLine) >= 1
+        ? Math.trunc(Number(chunks[0].startLine))
+        : 1,
+    };
+  }
+  let maxEnd = 0;
+  let allHaveLines = true;
+  for (const c of chunks) {
+    const s = Number(c.startLine);
+    const e = Number(c.endLine);
+    if (!Number.isFinite(s) || s < 1 || !Number.isFinite(e) || e < s) {
+      allHaveLines = false;
+      break;
+    }
+    if (e > maxEnd) maxEnd = Math.trunc(e);
+  }
+  if (!allHaveLines || maxEnd <= 0 || maxEnd > 200_000) {
+    return { text: chunks.map((c) => String(c.text ?? "")).join("\n"), baseStartLine: 1 };
+  }
+  const lines = new Array(maxEnd).fill("");
+  for (const c of chunks) {
+    const startIdx = Math.trunc(Number(c.startLine)) - 1;
+    const chunkLines = String(c.text ?? "").split(/\r?\n/);
+    for (let k = 0; k < chunkLines.length && startIdx + k < maxEnd; k++) {
+      lines[startIdx + k] = chunkLines[k];
+    }
+  }
+  return { text: lines.join("\n"), baseStartLine: 1 };
+}
+
+function loadVerifiedWorkspaceFullText(storage, primaryChunk) {
+  const absPath = primaryChunk?.absPath;
+  const MAX_RECALL_READ_BYTES = 4 * 1024 * 1024;
+  if (absPath && typeof absPath === "string") {
+    try {
+      const st = fs.statSync(absPath);
+      if (st.isFile() && st.size <= MAX_RECALL_READ_BYTES) {
+        const raw = fs.readFileSync(absPath, "utf8");
+        const safe = findSensitive(raw).length ? redactSensitive(raw) : raw;
+        return { text: safe, baseStartLine: 1, fromDisk: true };
+      }
+    } catch {
+      // 文件已移动或不可读：平滑回退到 SQLite 已索引分块重建
+    }
+  }
+  const allChunks = typeof storage.getChunksForIndexedFile === "function" && absPath
+    ? storage.getChunksForIndexedFile(absPath, primaryChunk?.project)
+    : [];
+  if (allChunks.length > 0) {
+    return { ...reconstructFileFromChunks(allChunks), fromDisk: false };
+  }
+  return {
+    text: String(primaryChunk?.text ?? ""),
+    baseStartLine: Number.isFinite(Number(primaryChunk?.startLine)) && Number(primaryChunk?.startLine) >= 1
+      ? Math.trunc(Number(primaryChunk.startLine))
+      : 1,
+    fromDisk: false,
+  };
+}
+
+function mergeSliceMetadata(baseRecord, sliced, fieldName) {
+  return {
+    ...baseRecord,
+    [fieldName]: sliced.text,
+    ...(fieldName === "text" ? { textLength: sliced.text.length } : {}),
+    startLine: sliced.startLine,
+    endLine: sliced.endLine,
+    totalLines: sliced.totalLines,
+    hasMore: sliced.hasMore,
+    ...(sliced.nextStartLine != null ? { nextStartLine: sliced.nextStartLine } : {}),
+    ...(sliced.matchedSection
+      ? {
+          matchedSection: sliced.matchedSection,
+          ...(fieldName === "text" ? { headingPath: sliced.matchedSection.headingPath } : {}),
+        }
+      : {}),
+    ...(sliced.continueHint ? { continueHint: sliced.continueHint } : {}),
+    ...(sliced.sectionNotFound
+      ? {
+          sectionNotFound: true,
+          requestedSection: sliced.requestedSection,
+          availableSections: sliced.availableSections,
+        }
+      : {}),
+  };
+}
+
+/**
+ * 主线程与 read-worker 共用的统一 `recall` 实现（含 basic-memory 章节定位、行区间切片与 Token 预算续读游标）。
+ */
+export function executeRecallWithSlice(storage, {
+  key = null,
+  targetId = null,
+  scope = "global",
+  includeHistory = false,
+  touch = true,
+  section = null,
+  lines = null,
+  maxTokens = null,
+} = {}) {
+  const id = typeof targetId === "string" && targetId.trim() ? targetId.trim() : null;
+  const hasSection = typeof section === "string" && section.trim().length > 0;
+  const hasLines = lines !== null && lines !== undefined && String(lines).trim() !== "";
+  const hasMaxTokens = maxTokens !== null && maxTokens !== undefined && Number(maxTokens) > 0;
+  const wantSlice = hasSection || hasLines || hasMaxTokens;
+
+  const recallWorkspace = (rawId) => {
+    const exactChunk = storage.getChunkById(rawId);
+    const isSpecificChunkId = /#\d+$/.test(rawId);
+    let primaryChunk = exactChunk;
+    if (!primaryChunk && typeof storage.getChunksForIndexedFile === "function") {
+      const fileChunks = storage.getChunksForIndexedFile(rawId);
+      if (fileChunks.length > 0) primaryChunk = fileChunks[0];
+    }
+    if (!primaryChunk) return null;
+
+    if (!wantSlice && exactChunk && isSpecificChunkId) {
+      return { sourceType: "workspace", ...exactChunk };
+    }
+    const { text: fullText, baseStartLine } = loadVerifiedWorkspaceFullText(storage, primaryChunk);
+    const baseRecord = {
+      sourceType: "workspace",
+      ...primaryChunk,
+      id: exactChunk ? exactChunk.id : rawId,
+    };
+    if (!wantSlice) {
+      const total = fullText.split(/\r?\n/).length;
+      return {
+        ...baseRecord,
+        text: fullText,
+        textLength: fullText.length,
+        startLine: baseStartLine,
+        endLine: baseStartLine + total - 1,
+        totalLines: baseStartLine + total - 1,
+      };
+    }
+    const sliced = sliceTextWithCursor(fullText, {
+      section,
+      lines,
+      maxTokens,
+      baseStartLine,
+      idHint: rawId,
+    });
+    return mergeSliceMetadata(baseRecord, sliced, "text");
+  };
+
+  if (id) {
+    if (id.startsWith("file:")) {
+      return recallWorkspace(id);
+    }
+    let byId = null;
+    try {
+      byId = storage.getMemoryById(id, { touch, includeHistory });
+    } catch (error) {
+      if (touch && isBusyError(error)) byId = storage.getMemoryById(id, { touch: false, includeHistory });
+      else throw error;
+    }
+    if (byId) {
+      const decorated = { sourceType: "memory", ...decorateMemory(byId) };
+      if (!wantSlice) return decorated;
+      const sliced = sliceTextWithCursor(String(decorated.value ?? ""), {
+        section,
+        lines,
+        maxTokens,
+        baseStartLine: 1,
+        idHint: id,
+        keyHint: decorated.key || "",
+        scopeHint: decorated.scope || scope || "global",
+      });
+      return mergeSliceMetadata(decorated, sliced, "value");
+    }
+    return recallWorkspace(id);
+  }
+
+  if (!key) return null;
+  let memory;
+  try {
+    memory = storage.getActiveMemory(key, scope, { touch, includeHistory });
+  } catch (error) {
+    // 写锁忙时不能让"读"失败：放弃 touch，重试一次纯读。
+    if (touch && isBusyError(error)) {
+      memory = storage.getActiveMemory(key, scope, { touch: false, includeHistory });
+    } else {
+      throw error;
+    }
+  }
+  const decorated = decorateMemory(memory);
+  if (!decorated) return null;
+  if (!wantSlice) return decorated;
+  const sliced = sliceTextWithCursor(String(decorated.value ?? ""), {
+    section,
+    lines,
+    maxTokens,
+    baseStartLine: 1,
+    keyHint: decorated.key || key,
+    scopeHint: decorated.scope || scope || "global",
+  });
+  return mergeSliceMetadata(decorated, sliced, "value");
 }
 
 /**
@@ -1235,6 +1488,8 @@ export class DshMemory {
     evidence = "",
     notApplicableWhen = "",
     ttlDays,
+    validFrom,
+    validTo,
     source,
     importance,
     confidence,
@@ -1271,22 +1526,12 @@ export class DshMemory {
     if (ttlDays !== undefined && (typeof ttlDays !== "number" || !Number.isFinite(ttlDays) || ttlDays < 0)) {
       throw new Error("ttlDays must be a non-negative, finite expiry interval");
     }
-    const days = ttlDays === undefined ? (normalizedKind === "debug" ? 14 : 0) : ttlDays;
     const now = Number.isFinite(Number(explicitNow)) ? Number(explicitNow) : Date.now();
-    const expiresAtMs = days === 0 ? null : now + days * 86400000;
-    if (expiresAtMs !== null && expiresAtMs > 8640000000000000) {
-      throw new Error("ttlDays must be a non-negative, finite expiry interval");
-    }
-
-    const importanceValue = importance === undefined
-      ? DEFAULT_IMPORTANCE[normalizedKind]
-      : Number(importance);
-    if (!Number.isFinite(importanceValue) || importanceValue < 0 || importanceValue > 1) {
-      throw new Error("importance must be a number between 0 and 1");
-    }
-    const confidenceValue = confidence === undefined ? 0.8 : Number(confidence);
-    if (!Number.isFinite(confidenceValue) || confidenceValue < 0 || confidenceValue > 1) {
-      throw new Error("confidence must be a number between 0 and 1");
+    const parsedValidFromMs = parseTemporalPoint(validFrom, { label: "validFrom", bound: "start" });
+    const validFromMs = parsedValidFromMs ?? now;
+    const validToMs = parseTemporalPoint(validTo, { label: "validTo", bound: "end" });
+    if (validToMs !== null && validToMs <= validFromMs) {
+      throw new Error("validTo must be greater than validFrom");
     }
 
     let scannedValue;
@@ -1304,6 +1549,32 @@ export class DshMemory {
     if (hits.length) {
       const names = [...new Set(hits.map((hit) => hit.name))].join(", ");
       throw new Error("value/reason contains sensitive content (" + names + ") — rewrite without tokens/keys and retry");
+    }
+
+    const rawDays = ttlDays === undefined ? (normalizedKind === "debug" ? 14 : 0) : ttlDays;
+    // Graphiti #2366 护栏：拦截模型把项目排期/交付截止日（如 "by the end of Q3"、"周五前完成"）误当作记忆自毁倒计时 ttlDays
+    const deadlineGuard = guardSoftDeadlineTtl({
+      text: scannedValue,
+      reason: reasonText,
+      kind: normalizedKind,
+      ttlDays: rawDays,
+      explicitValidToMs: validToMs,
+    });
+    const days = deadlineGuard.ttlDays;
+    const expiresAtMs = days === 0 ? null : now + days * 86400000;
+    if (expiresAtMs !== null && expiresAtMs > 8640000000000000) {
+      throw new Error("ttlDays must be a non-negative, finite expiry interval");
+    }
+
+    const importanceValue = importance === undefined
+      ? DEFAULT_IMPORTANCE[normalizedKind]
+      : Number(importance);
+    if (!Number.isFinite(importanceValue) || importanceValue < 0 || importanceValue > 1) {
+      throw new Error("importance must be a number between 0 and 1");
+    }
+    const confidenceValue = confidence === undefined ? 0.8 : Number(confidence);
+    if (!Number.isFinite(confidenceValue) || confidenceValue < 0 || confidenceValue > 1) {
+      throw new Error("confidence must be a number between 0 and 1");
     }
 
     const dedupeEnabled = dedupe !== undefined
@@ -1327,6 +1598,11 @@ export class DshMemory {
       source: source || buildProducer({ runtime: "memory" }),
       expiresAt: isoOrNull(expiresAtMs),
       expiresAtMs,
+      validFrom: isoOrNull(validFromMs),
+      validFromMs,
+      validTo: isoOrNull(validToMs),
+      validToMs,
+      temporalGuardNote: deadlineGuard.note,
       ttlDays: days,
       dedupe: dedupeEnabled,
       dedupeThreshold: resolvedDedupeThreshold,
@@ -1403,14 +1679,17 @@ export class DshMemory {
       confidence: metadata.confidence,
       pinned: metadata.pinned,
       expiresAt: metadata.expiresAtMs,
+      validFrom: metadata.validFromMs,
+      validTo: metadata.validToMs,
       source: metadata.source,
       supersedesId: metadata.supersedesId,
       denseVector,
       now: metadata.nowMs,
     });
     return {
-      ...decorateMemory(saved),
+      ...decorateMemory(saved, metadata.nowMs),
       deduped: false,
+      ...(metadata.temporalGuardNote ? { temporalGuardNote: metadata.temporalGuardNote } : {}),
       potentialConflicts: conflicts,
       supersededIds: Array.isArray(saved.supersededIds) ? saved.supersededIds : [],
     };
@@ -1543,48 +1822,28 @@ export class DshMemory {
     };
   }
 
-  recall(key, scope = "global", { id = null, includeHistory = false, touch = true, toFile = false } = {}) {
+  recall(key, scope = "global", {
+    id = null,
+    includeHistory = false,
+    touch = true,
+    toFile = false,
+    section = null,
+    lines = null,
+    maxTokens = null,
+  } = {}) {
     const targetId = typeof id === "string" && id.trim() ? id.trim() : null;
-    if (targetId) {
-      if (targetId.startsWith("file:")) {
-        const chunk = this.storage.getChunkById(targetId);
-        if (!chunk) return null;
-        const wrapped = { sourceType: "workspace", ...chunk };
-        return toFile ? this._materializeToFile(wrapped) : wrapped;
-      }
-      let byId;
-      try {
-        byId = this.storage.getMemoryById(targetId, { touch, includeHistory });
-      } catch (error) {
-        if (touch && isBusyError(error)) byId = this.storage.getMemoryById(targetId, { touch: false, includeHistory });
-        else throw error;
-      }
-      if (byId) {
-        const decorated = { sourceType: "memory", ...decorateMemory(byId) };
-        return toFile ? this._materializeToFile(decorated) : decorated;
-      }
-      const chunk = this.storage.getChunkById(targetId);
-      if (chunk) {
-        const wrapped = { sourceType: "workspace", ...chunk };
-        return toFile ? this._materializeToFile(wrapped) : wrapped;
-      }
-      return null;
-    }
-    if (!key) return null;
-    let memory;
-    try {
-      memory = this.storage.getActiveMemory(key, scope, { touch, includeHistory });
-    } catch (error) {
-      // 写锁忙时不能让"读"失败：放弃 touch，重试一次纯读。
-      if (touch && isBusyError(error)) {
-        memory = this.storage.getActiveMemory(key, scope, { touch: false, includeHistory });
-      } else {
-        throw error;
-      }
-    }
-    const decorated = decorateMemory(memory);
-    if (!decorated) return null;
-    return toFile ? this._materializeToFile(decorated) : decorated;
+    const record = executeRecallWithSlice(this.storage, {
+      key,
+      targetId,
+      scope,
+      includeHistory,
+      touch,
+      section,
+      lines,
+      maxTokens,
+    });
+    if (!record) return null;
+    return toFile ? this._materializeToFile(record) : record;
   }
 
   async recallAsync(key, scope = "global", options = {}) {
@@ -1595,6 +1854,9 @@ export class DshMemory {
       scope,
       includeHistory: options.includeHistory === true,
       touch: options.touch !== false,
+      section: options.section ?? null,
+      lines: options.lines ?? null,
+      maxTokens: options.maxTokens ?? null,
     })).value;
     if (!value) return null;
     return options.toFile === true ? this._materializeToFile(value) : value;
@@ -1697,7 +1959,7 @@ export class DshMemory {
       const statusTag = row.status && row.status !== "active" ? ` · [${row.status}]` : "";
       lines.push(`### [${badge}] ${stripLoneSurrogates(String(row.key || row.id))}${pinTag}${statusTag}`);
       lines.push(`- **id**: \`${row.id}\` | **class**: \`${row.memoryClass || "fact"}\` | **importance**: ${row.importance} | **confidence**: ${row.confidence}`);
-      lines.push(`- **updatedAt**: ${row.updatedAt ? new Date(Number(row.updatedAt)).toISOString() : "unknown"}${row.expiresAt ? " | **expiresAt**: " + row.expiresAt : ""}`);
+      lines.push(`- **updatedAt**: ${row.updatedAt ? new Date(Number(row.updatedAt)).toISOString() : "unknown"}${row.validFrom ? " | **validFrom**: " + row.validFrom : ""}${row.validTo ? " | **validTo**: " + row.validTo : ""}${row.expiresAt ? " | **expiresAt**: " + row.expiresAt : ""}`);
       if (Array.isArray(row.tags) && row.tags.length) {
         lines.push(`- **tags**: ${row.tags.map((t) => "`" + stripLoneSurrogates(t) + "`").join(", ")}`);
       }

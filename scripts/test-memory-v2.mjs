@@ -38,9 +38,11 @@ import { rrfFuse, cognitiveActivation, lexicalSimilarity, applyDiversityAndCap }
 import { redactSensitive } from '../plugins/dsh-memory/lib/sensitive.mjs'
 import { stripLoneSurrogates, truncateSafe, escapePromptBraces, neutralizeUntrustedBoundary, renderBootstrapMemoryBlock } from '../plugins/dsh-memory/lib/prompt-safety.mjs'
 import { anchorRelativeDates } from '../plugins/dsh-memory/lib/reldate.mjs'
+import { scanMarkdownSections, resolveSectionSelector, parseLineRange, sliceTextWithCursor } from '../plugins/dsh-memory/lib/section-slice.mjs'
+import { parseTemporalPoint, clampSupersededValidTo, evaluateTemporalValidity, guardSoftDeadlineTtl } from '../plugins/dsh-memory/lib/temporal-guard.mjs'
 import { DshMemory } from '../plugins/dsh-memory/lib/memory.mjs'
 import { loadSessionMemoryContext, buildSessionContext } from '../lib/session-start-hook.mjs'
-import { dshParameters } from '../lib/tool-registry.mjs'
+import { dshParameters, mcpAnnotations, renderToolSynopsis, renderToolManual, renderDomainManual, registryToolNames } from '../lib/tool-registry.mjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mem-test-'))
@@ -2995,6 +2997,295 @@ async function testLingshuEnhancements() {
 }
 
 // ---------------------------------------------------------------------------
+// 14. v1.4.0 提炼机制（basic-memory 章节/行区间续读 + Graphiti 双时态 #2012/#2366 + 四维注解 SYNOPSIS + memory:// 资源）
+// ---------------------------------------------------------------------------
+async function testV14Distillations() {
+  const root = path.join(tempRoot, 'v14-distill')
+  const dataDir = path.join(root, 'data')
+  const wsDir = path.join(root, 'ws')
+  const home = path.join(root, 'home')
+  fs.mkdirSync(wsDir, { recursive: true })
+  fs.mkdirSync(home, { recursive: true })
+
+  // 14a. section-slice 单元测试（围栏免疫 + CI/CD 斜杠标题优先 + 同名 [N] 消歧 + maxTokens 续读游标）
+  const sampleDoc = [
+    '# System Manual',
+    '',
+    '```bash',
+    '# comment inside fence must NOT be parsed as heading',
+    '## fake fenced heading',
+    '```',
+    '',
+    '## CI/CD',
+    'Pipeline runs check.mjs and test-memory-v2.mjs on Windows x64.',
+    'Release workflow verifies SHA-256 and +crt-static binary.',
+    '',
+    '## Architecture',
+    'Overview of storage engine.',
+    '',
+    '### Decisions',
+    'Decision 0: Use SQLite WAL + FTS5 as single source of truth.',
+    '',
+    '## Operations',
+    'Runbooks for daily ops.',
+    '',
+    '### Decisions',
+    'Decision 1: Keep semantic vectorization opt-in and local-first.',
+    'Extra line A for budget pagination test.',
+    'Extra line B for budget pagination test.',
+    'Extra line C for budget pagination test.',
+  ].join('\n')
+
+  const sections = scanMarkdownSections(sampleDoc)
+  eq(sections.some((s) => s.title.includes('fake fenced') || s.title.includes('comment inside')), false,
+    'section-slice: 代码围栏内的 # 注释与伪标题 100% 免疫')
+  const cicd = resolveSectionSelector(sections, 'CI/CD')
+  eq(cicd.matched?.title, 'CI/CD', 'section-slice: 含斜杠字面标题 "CI/CD" 优先精确命中而不被误拆路径')
+  const nestedDec = resolveSectionSelector(sections, 'Operations/Decisions')
+  ok(nestedDec.matched?.headingPath === 'System Manual / Operations / Decisions',
+    'section-slice: 层级路径 "Operations/Decisions" 精确命中子树章节', nestedDec.matched)
+  const dup0 = resolveSectionSelector(sections, 'Decisions[0]')
+  const dup1 = resolveSectionSelector(sections, 'Decisions[1]')
+  ok(dup0.matched && dup1.matched && dup0.matched.startLine < dup1.matched.startLine,
+    'section-slice: 同名重复章节支持 Decisions[0] / Decisions[1] 0-based 序号消歧')
+
+  const page1 = sliceTextWithCursor(sampleDoc, { section: 'Decisions[1]', maxTokens: 18, idHint: 'file:doc.md#0' })
+  eq(page1.hasMore, true, 'section-slice: maxTokens 超出时按整行截断并标记 hasMore=true')
+  ok(Number.isInteger(page1.nextStartLine) && page1.continueHint?.includes(`lines="${page1.nextStartLine}-`),
+    'section-slice: 返回精确 nextStartLine 与可直接调用的 continueHint', page1)
+  const page2 = sliceTextWithCursor(sampleDoc, { lines: `${page1.nextStartLine}-${dup1.matched.endLine}` })
+  ok(page2.text.includes('Extra line C'), 'section-slice: 沿 nextStartLine 续读无损覆盖剩余全部行', page2.text)
+
+  writeFile(wsDir, 'docs/handbook.md', sampleDoc)
+
+  // 14b. Graphiti #2012 & #2366 双时态护栏 + DshMemory 端到端章节切片续读
+  const anchorNow = Date.parse('2026-12-24T00:00:00.000Z')
+  const mem = new DshMemory({ dataDir, project: 'v14-proj' })
+  try {
+    const idxRes = await mem.indexWorkspaceAsync(wsDir, { budgetMs: 30000 })
+    ok(idxRes.indexed >= 1, 'v14 workspace: 成功索引 handbook.md')
+    const searchRes = await mem.searchDetailed('Pipeline runs check.mjs', 5, { domain: 'workspace', mode: 'bm25' })
+    ok(searchRes.hits.length >= 1, 'v14 workspace: BM25 命中 handbook.md')
+    const hitId = searchRes.hits[0].id
+
+    // 通过分块 ID 直接跨块按章节读取 CI/CD 与 Decisions[1]
+    const recalledCicd = await mem.recallAsync(null, 'global', { id: hitId, section: 'CI/CD' })
+    ok(recalledCicd?.text?.includes('+crt-static') && !recalledCicd.text.includes('Decision 0'),
+      'v14 recall: 工作区分块 ID 支持跨块定位读取指定章节 "CI/CD"', recalledCicd)
+    const recalledByRelFile = await mem.recallAsync(null, 'global', { id: 'file:docs/handbook.md', section: 'Decisions[1]' })
+    ok(recalledByRelFile?.text?.includes('Decision 1:') && !recalledByRelFile.text.includes('Decision 0:'),
+      'v14 recall: 支持按 file:<relPath> + Decisions[1] 精确读取第二个同名章节', recalledByRelFile)
+
+    // 即使磁盘原文件被删除，也能从 SQLite 分块按 1-based 行号重建并做章节切片
+    fs.unlinkSync(path.join(wsDir, 'docs', 'handbook.md'))
+    const recalledFallback = await mem.recallAsync(null, 'global', { id: hitId, section: 'Architecture' })
+    ok(recalledFallback?.text?.includes('Overview of storage engine'),
+      'v14 recall: 磁盘原文件移除后自动回退 SQLite 分块无重叠重建章节', recalledFallback)
+
+    const missingSec = await mem.recallAsync(null, 'global', { id: hitId, section: 'NonExistentSection' })
+    eq(missingSec?.sectionNotFound, true, 'v14 recall: 未命中章节时返回 sectionNotFound=true')
+    ok(Array.isArray(missingSec?.availableSections) && missingSec.availableSections.some((s) => s.includes('CI/CD')),
+      'v14 recall: 未命中章节时附带 availableSections 可用目录列表', missingSec?.availableSections)
+
+    // 认知记忆同样支持 section / lines / maxTokens 切片
+    await mem.rememberAsync('release-runbook', sampleDoc, 'v14-scope', { kind: 'procedural', now: anchorNow })
+    const memSlice = await mem.recallAsync('release-runbook', 'v14-scope', { lines: '8-10', touch: false })
+    eq(memSlice.startLine, 8, 'v14 recall: 认知记忆支持 lines="8-10" 起始行')
+    eq(memSlice.endLine, 10, 'v14 recall: 认知记忆支持 lines="8-10" 结束行')
+    ok(memSlice.value.includes('## CI/CD') && memSlice.hasMore === true && memSlice.nextStartLine === 11,
+      'v14 recall: 认知记忆按行切片返回精确正文与 nextStartLine=11', memSlice)
+
+    // Graphiti #2012 防线 1：未来 validTo > now 保持 active、绝不误标为立刻过期
+    const futureRule = await mem.rememberAsync(
+      'q1-freeze-window',
+      '发版冻结窗口内禁止合入破坏性 Schema 变更',
+      'v14-scope',
+      {
+        kind: 'convention',
+        validFrom: '2026-12-20',
+        validTo: '2027-03-31',
+        now: anchorNow,
+      },
+    )
+    eq(futureRule.expired, false, 'Graphiti #2012: 未来 validTo (2027-03-31 > now) 保持 active 且 expired=false')
+    ok(String(futureRule.validTo).startsWith('2027-03-31T23:59:59'), 'Graphiti #2012: 纯日期 validTo 对齐当日日终 UTC 23:59:59.999', futureRule.validTo)
+    const activeNowList = await mem.listMemoriesAsync({ scope: 'v14-scope', status: 'active', includeExpired: false, now: anchorNow })
+    ok(activeNowList.some((m) => m.key === 'q1-freeze-window'), 'Graphiti #2012: 未来 validTo 记忆正常出现在当前活跃列表')
+    const afterFreeze = Date.parse('2027-04-02T00:00:00.000Z')
+    const activeAfterFreeze = mem.storage.listMemories({ scope: 'v14-scope', status: 'active', includeExpired: false, now: afterFreeze })
+    eq(activeAfterFreeze.some((m) => m.key === 'q1-freeze-window'), false,
+      'Graphiti #2012: 一旦时间跨过 validTo (2027-04-02)，检索与列表自动将其作为已失效过滤')
+
+    // Graphiti #2012 防线 2：supersede 时单调收缩 old.valid_to = min(old.valid_to, closeAt)，绝不反向延长已闭合区间
+    const supersededAt = Date.parse('2027-05-01T00:00:00.000Z')
+    const newRule = await mem.rememberAsync(
+      'q1-freeze-window',
+      'Q2 起解除冻结，恢复常规双周发版',
+      'v14-scope',
+      { kind: 'convention', now: supersededAt },
+    )
+    eq(newRule.supersededIds.includes(futureRule.id), true, 'Graphiti #2012: 同 key 新版本正常取代旧版本')
+    const oldRowInDb = mem.storage.getMemoryById(futureRule.id)
+    eq(oldRowInDb.status, 'superseded', 'Graphiti #2012: 旧版本状态转为 superseded')
+    eq(oldRowInDb.validTo, Date.parse('2027-03-31T23:59:59.999Z'),
+      'Graphiti #2012: 在 2027-05-01 取代原定 2027-03-31 结束的规则时，old.valid_to 严格保持 2027-03-31 而不被反向拉长到 05-01')
+
+    // 双时态未来 validFrom > now：待生效标注与认知激活温和折算
+    const pendingRule = await mem.rememberAsync(
+      'next-year-protocol',
+      '2028 年起全面启用 v3 二进制帧协议',
+      'v14-scope',
+      { kind: 'decision', validFrom: '2028-01-01', now: anchorNow },
+    )
+    eq(pendingRule.notYetEffective, true, 'bi-temporal: validFrom > now 自动标记 notYetEffective=true')
+    const actPending = cognitiveActivation(pendingRule, anchorNow)
+    eq(actPending.expiredPenalty, 0.75, 'bi-temporal: 尚未到生效期的规则激活度折算 0.75x，不压过当前生效规则')
+    const ctxOut = mem.assembleContext({ scope: 'v14-scope', tokenBudget: 1600, now: anchorNow })
+    ok(ctxOut.text.includes('[⏳待生效：2028-01-01]'), 'bi-temporal: 工作记忆显式渲染 [⏳待生效：YYYY-MM-DD] 标签', ctxOut.text)
+
+    // Graphiti #2366 防线："by the end of Q3" / "周五前完成" 软截止期绝不误判为记忆自毁 TTL（免疫 "end" 自否决漏洞）
+    const enMilestone = await mem.rememberAsync(
+      'rust-gateway-roadmap',
+      'Complete Rust gateway migration by the end of Q3 to cut p99 latency',
+      'v14-scope',
+      { kind: 'decision', ttlDays: 30, now: anchorNow },
+    )
+    eq(enMilestone.expiresAt, null, 'Graphiti #2366 (EN): "by the end of Q3" 软排期自动剥离误传的 ttlDays=30，保持永不过期')
+    ok(String(enMilestone.temporalGuardNote || '').includes('soft_deadline_preserved'),
+      'Graphiti #2366 (EN): 返回可审计的 temporalGuardNote 说明', enMilestone.temporalGuardNote)
+
+    const zhMilestone = await mem.rememberAsync(
+      'gateway-friday-target',
+      '计划在周五前完成订单网关双写改造上线',
+      'v14-scope',
+      { kind: 'fact', ttlDays: 5, now: anchorNow },
+    )
+    eq(zhMilestone.expiresAt, null, 'Graphiti #2366 (ZH): "计划在周五前完成…上线" 软排期自动剥离误传的 ttlDays=5')
+
+    const genuineTemp = await mem.rememberAsync(
+      'temp-rate-limit-bypass',
+      'Temporary workaround: lower batch size by the end of Q3; expires automatically after hotfix',
+      'v14-scope',
+      { kind: 'fact', ttlDays: 7, now: anchorNow },
+    )
+    ok(genuineTemp.expiresAt !== null && !genuineTemp.temporalGuardNote,
+      'Graphiti #2366 对偶精确性：含显式 "Temporary workaround / expires" 的短期绕过正常保留 ttlDays=7', genuineTemp)
+  } finally {
+    mem.close()
+  }
+
+  // 14c. 四维 MCP ToolAnnotations + Schema 自动生成 SYNOPSIS (/memory man) + 真实 stdio MCP memory:// 资源读取
+  const allRegNames = registryToolNames()
+  ok(allRegNames.length >= 70, 'registry: 全仓注册表包含 >=70 个工具')
+  const recallAnn = mcpAnnotations('memory_recall')
+  eq(JSON.stringify(recallAnn), JSON.stringify({
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  }), 'annotations: memory_recall 具备完整四维只读幂等注解')
+  const saveAnn = mcpAnnotations('memory_save')
+  eq(JSON.stringify(saveAnn), JSON.stringify({
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  }), 'annotations: memory_save 具备完整四维写侧幂等纯本机注解')
+  const forgetAnn = mcpAnnotations('memory_forget')
+  eq(forgetAnn.destructiveHint === true && forgetAnn.idempotentHint === true, true,
+    'annotations: memory_forget 标记 destructiveHint=true & idempotentHint=true')
+
+  const recallSynopsis = renderToolSynopsis('memory_recall')
+  ok(recallSynopsis.includes('section?: string') && recallSynopsis.includes('lines?: string') && recallSynopsis.includes('maxTokens?: number'),
+    'synopsis: renderToolSynopsis 自动从 REGISTRY 派生新增切片参数', recallSynopsis)
+  const domainMan = renderDomainManual({ prefix: 'memory_', lang: 'zh' })
+  ok(domainMan.includes('memory_recall') && domainMan.includes('validFrom') && domainMan.includes('SYNOPSIS'),
+    'manual: renderDomainManual 自动覆盖全部 memory_* 工具签名与安全提示')
+
+  const savedDir = process.env.DSH_MEMORY_DIR
+  process.env.DSH_MEMORY_DIR = dataDir
+  let pluginMod = null
+  try {
+    const pluginUrl = pathToFileURL(path.join(repoRoot, 'plugins', 'dsh-memory', 'index.js')).href + '?v14-man=' + Date.now()
+    pluginMod = await import(pluginUrl)
+    const manAll = await pluginMod.handleMemorySlashCommand({ rawInput: '/memory man' })
+    eq(manAll.kind, 'success', 'slash command: /memory man 返回全量工具手册')
+    const manOne = await pluginMod.handleMemorySlashCommand({ rawInput: '/memory man recall' })
+    ok(manOne.kind === 'success' && manOne.text.includes('memory_recall(') && manOne.text.includes('maxTokens'),
+      'slash command: /memory man recall 支持短名解析并输出 SYNOPSIS', manOne.text)
+  } finally {
+    try { pluginMod?.closeMemory?.() } catch { /* ignore */ }
+    if (savedDir === undefined) delete process.env.DSH_MEMORY_DIR
+    else process.env.DSH_MEMORY_DIR = savedDir
+  }
+
+  // 拉起真实 MCP stdio server 验证 tools/list 四维注解与 memory:// resources/list + resources/read
+  const mcp = startMcp({
+    ...process.env,
+    DSH_MEMORY_DIR: dataDir,
+    DSH_HOME: home,
+    DSH_NO_ENV_FALLBACK: '1',
+    DSH_MEMORY_EMBED_PROVIDER: 'bigram',
+    DSH_MEMORY_SEMANTIC_EMBED_PROVIDER: 'bigram',
+    DSH_TOOL_PROFILE: 'memory',
+  })
+  try {
+    await mcp.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-v14-resources', version: '1.4.0' },
+    })
+    mcp.notify('notifications/initialized', {})
+
+    const tList = await mcp.request('tools/list', {})
+    const mcpRecallTool = (tList?.tools || []).find((t) => t.name === 'memory_recall')
+    eq(mcpRecallTool?.annotations?.idempotentHint, true, 'mcp stdio: tools/list 透传 idempotentHint=true')
+    eq(mcpRecallTool?.annotations?.destructiveHint, false, 'mcp stdio: tools/list 透传 destructiveHint=false')
+
+    const rList = await mcp.request('resources/list', {})
+    const rUris = (rList?.resources || []).map((r) => r.uri)
+    ok(rUris.includes('memory://status') && rUris.includes('memory://man'),
+      'mcp resources: resources/list 暴露 memory://status 与 memory://man', rUris)
+
+    const tplList = await mcp.request('resources/templates/list', {})
+    const tplUris = (tplList?.resourceTemplates || []).map((t) => t.uriTemplate)
+    ok(
+      tplUris.includes('memory://man/{tool}') &&
+      tplUris.includes('memory://context/{scope}') &&
+      tplUris.includes('memory://export/{scope}') &&
+      tplUris.includes('memory://item/{scope}/{key}'),
+      'mcp resources: resources/templates/list 暴露 4 个参数化 memory:// URI 模板',
+      tplUris,
+    )
+
+    const readStatus = await mcp.request('resources/read', { uri: 'memory://status' })
+    const parsedStatus = JSON.parse(readStatus?.contents?.[0]?.text || '{}')
+    eq(parsedStatus.storageEngine, 'sqlite-fts5+dshvec', 'mcp resources: resources/read(memory://status) 返回实时存储状态')
+
+    const readMan = await mcp.request('resources/read', { uri: 'memory://man/memory_save' })
+    ok(String(readMan?.contents?.[0]?.text || '').includes('validFrom') && String(readMan?.contents?.[0]?.text || '').includes('SYNOPSIS'),
+      'mcp resources: resources/read(memory://man/memory_save) 返回自动生成手册')
+
+    const readCtx = await mcp.request('resources/read', { uri: 'memory://context/v14-scope' })
+    ok(String(readCtx?.contents?.[0]?.text || '').includes('next-year-protocol'),
+      'mcp resources: resources/read(memory://context/v14-scope) 返回装配好的工作记忆 Markdown')
+
+    const readExport = await mcp.request('resources/read', { uri: 'memory://export/v14-scope' })
+    ok(String(readExport?.contents?.[0]?.text || '').includes('# dsh-memory 长期记忆导出手册'),
+      'mcp resources: resources/read(memory://export/v14-scope) 返回完整可读导出手册')
+
+    const readItem = await mcp.request('resources/read', { uri: 'memory://item/v14-scope/q1-freeze-window' })
+    const parsedItem = JSON.parse(readItem?.contents?.[0]?.text || '{}')
+    ok(parsedItem.found === true && Array.isArray(parsedItem.history) && parsedItem.history.length === 1,
+      'mcp resources: resources/read(memory://item/v14-scope/q1-freeze-window) 无副作用读取条目及取代历史链', parsedItem)
+  } finally {
+    try { mcp.child.kill() } catch { /* ignore */ }
+    await Promise.race([once(mcp.child, 'exit'), sleep(5000)]).catch(() => {})
+    await sleep(300)
+  }
+}
+
+// ---------------------------------------------------------------------------
 // runner
 // ---------------------------------------------------------------------------
 try {
@@ -3011,6 +3302,7 @@ try {
   await group('11. 本机 Ollama / 回环 embedding', testOllamaLocalEmbeddings)
   await group('12. v1.2.0 架构优化（SQLite 缓存 / 无损展开 / 演化链 / Cordis Hooks）', testV12Optimizations)
   await group('13. 灵枢精华机制纯 Node 增强（边界安全 / 两宽脱敏 / 相对日期 / pitfall / 归并导出）', testLingshuEnhancements)
+  await group('14. v1.4.0 提炼机制（章节/行切片续读 + 双时态护栏 #2012/#2366 + 四维注解 SYNOPSIS + memory:// 资源）', testV14Distillations)
 } finally {
   console.log('\n================ TEST SUMMARY ================')
   for (const entry of groups) {

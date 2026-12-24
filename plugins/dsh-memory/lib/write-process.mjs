@@ -107,14 +107,17 @@ process.on("message", async (message) => {
             confidence: metadata.confidence,
             pinned: metadata.pinned,
             expiresAt: metadata.expiresAtMs,
+            validFrom: metadata.validFromMs,
+            validTo: metadata.validToMs,
             source: metadata.source,
             supersedesId: metadata.supersedesId,
             denseVector: message.denseVector,
             now: nowMs,
           });
           value = {
-            ...decorateMemory(saved),
+            ...decorateMemory(saved, nowMs),
             deduped: false,
+            ...(metadata.temporalGuardNote ? { temporalGuardNote: metadata.temporalGuardNote } : {}),
             potentialConflicts: conflicts,
             supersededIds: Array.isArray(saved.supersededIds) ? saved.supersededIds : [],
           };

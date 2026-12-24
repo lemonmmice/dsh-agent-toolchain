@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { validateSchemas } from './lib/schema-dsl.mjs'
 import { createPrivateReferenceScanner } from './lib/private-references.mjs'
 import { findPromptRegistrations } from './lib/prompt-sections.mjs'
+import { REGISTRY, registryToolNames, mcpAnnotations, renderToolSynopsis, renderToolManual } from '../lib/tool-registry.mjs'
 
 const root = join(fileURLToPath(import.meta.url), '..', '..')
 
@@ -211,6 +212,44 @@ for (const f of walk(root)) {
   if (registrations === 0) {
     failures++
     console.error('PROMPT SECTION SCAN FOUND NOTHING: the plugins register sections, so the scanner pattern has drifted')
+  }
+}
+
+// 8. MCP 4-hint ToolAnnotations & schema-generated SYNOPSIS manual coverage guard.
+//    Every tool in REGISTRY must emit explicit boolean readOnlyHint / destructiveHint /
+//    idempotentHint / openWorldHint annotations, and its auto-generated SYNOPSIS must
+//    include every declared parameter so manuals can never drift from runtime schemas.
+{
+  const names = registryToolNames()
+  if (names.length === 0) {
+    failures++
+    console.error('TOOL REGISTRY EMPTY')
+  }
+  for (const name of names) {
+    const ann = mcpAnnotations(name)
+    if (
+      !ann ||
+      typeof ann.readOnlyHint !== 'boolean' ||
+      typeof ann.destructiveHint !== 'boolean' ||
+      typeof ann.idempotentHint !== 'boolean' ||
+      typeof ann.openWorldHint !== 'boolean'
+    ) {
+      failures++
+      console.error(`MCP ANNOTATIONS INCOMPLETE for ${name}:`, ann)
+      continue
+    }
+    if (ann.readOnlyHint && (ann.destructiveHint || !ann.idempotentHint)) {
+      failures++
+      console.error(`MCP READ-ONLY ANNOTATION CONTRADICTION for ${name}:`, ann)
+    }
+    const synopsis = renderToolSynopsis(name)
+    const manual = renderToolManual(name)
+    for (const p of REGISTRY[name]?.params || []) {
+      if (!synopsis.includes(p.name) || !manual.includes(p.name)) {
+        failures++
+        console.error(`TOOL SYNOPSIS/MANUAL DRIFT for ${name} param ${p.name}`)
+      }
+    }
   }
 }
 

@@ -13,7 +13,7 @@
  */
 import { envOr } from '../lib/env-fallback.mjs'
 import { parseProfile, toolAllowed } from '../lib/tool-profiles.mjs'
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import { join, dirname } from 'node:path'
@@ -36,6 +36,8 @@ import { sendRequest } from '../plugins/dsh-postman/lib/http.mjs'
 import { collectionTool, prepareAdhocRequest } from '../plugins/dsh-postman/lib/collection-tool.mjs'
 import { ASSERT_OPS, ASSERT_SOURCES, EXTRACT_SCOPES, EXTRACT_SOURCES, WorkspaceError } from '../plugins/dsh-postman/lib/workspace.mjs'
 import { DshMemory } from '../plugins/dsh-memory/lib/memory.mjs'
+import { redactSensitive } from '../plugins/dsh-memory/lib/sensitive.mjs'
+import { stripLoneSurrogates } from '../plugins/dsh-memory/lib/prompt-safety.mjs'
 import { makeFailureCorpus } from '../lib/failure-corpus.mjs'
 import { buildProducer, agentTurnFromMeta } from '../lib/failure-provenance.mjs'
 import { isExpectedRefusal } from '../plugins/dsh-ui-drive/lib/refusal.mjs'
@@ -61,7 +63,7 @@ import { createJevClient, parseJevArguments } from '../lib/jev-client.mjs'
 import { makeJevUiController } from '../lib/jev-ui.mjs'
 // W1：工具描述/参数结构收进单一真源（lib/tool-registry.mjs）；MCP 侧的 zod shape 由 mcp/registry-zod.mjs 生成。
 // 工具名仍以字面量出现在下面各 server.tool 调用的第一个实参（守卫要求名字是字面量、静态扫描须等于运行时）。
-import { mcpDescription, mcpAnnotations } from '../lib/tool-registry.mjs'
+import { mcpDescription, mcpAnnotations, renderToolManual, renderDomainManual, registryToolNames } from '../lib/tool-registry.mjs'
 import { mcpShape } from './registry-zod.mjs'
 import { makeToolProgress } from './tool-progress.mjs'
 import { runTaskTool, taskControl } from '../lib/task-tool-support.mjs'
@@ -113,7 +115,7 @@ function injectAnnotations(args) {
   if (last >= 0 && typeof args[last] === 'function') {
     // 在 handler 之前插入 annotations（若调用方已自带 annotations 对象则不重复插）
     const prev = args[last - 1]
-    const hasAnn = prev && typeof prev === 'object' && ('readOnlyHint' in prev || 'destructiveHint' in prev || 'openWorldHint' in prev)
+    const hasAnn = prev && typeof prev === 'object' && ('readOnlyHint' in prev || 'destructiveHint' in prev || 'idempotentHint' in prev || 'openWorldHint' in prev)
     if (!hasAnn) args.splice(last, 0, ann)
   }
   return args
@@ -1246,6 +1248,13 @@ function memoryHitView(hit) {
       expiresAt: row.expiresAt == null || row.expiresAt === ''
         ? null
         : (typeof row.expiresAt === 'string' ? row.expiresAt : new Date(Number(row.expiresAt)).toISOString()),
+      validFrom: row.validFrom == null || row.validFrom === ''
+        ? null
+        : (typeof row.validFrom === 'string' ? row.validFrom : new Date(Number(row.validFrom)).toISOString()),
+      validTo: row.validTo == null || row.validTo === ''
+        ? null
+        : (typeof row.validTo === 'string' ? row.validTo : new Date(Number(row.validTo)).toISOString()),
+      ...(row.notYetEffective ? { notYetEffective: true } : {}),
       scoreBreakdown: breakdown,
     }
   }
@@ -1342,6 +1351,8 @@ server.tool(
         notApplicableWhen: args.notApplicableWhen,
         dedupe: args.dedupe,
         anchorDates: args.anchorDates,
+        validFrom: args.validFrom,
+        validTo: args.validTo,
         source: producerNow(),
       })
       return jtext({ saved: true, ...row })
@@ -1360,14 +1371,21 @@ server.tool(
     if (!args.key && !args.id) {
       return jtext({ found: false, error: 'Either key or id is required for memory_recall' })
     }
-    const v = await mem().recallAsync(args.key, args.scope, {
-      id: args.id,
-      includeHistory: args.includeHistory === true,
-      touch: args.touch !== false,
-      toFile: args.toFile === true,
-    })
-    // Flat shape: value is the stored string (or text for workspace chunk), not a nested row object.
-    return jtext(v == null ? { found: false, ...(args.key ? { key: args.key } : {}), ...(args.id ? { id: args.id } : {}) } : { found: true, ...v })
+    try {
+      const v = await mem().recallAsync(args.key, args.scope, {
+        id: args.id,
+        includeHistory: args.includeHistory === true,
+        touch: args.touch !== false,
+        toFile: args.toFile === true,
+        section: args.section,
+        lines: args.lines,
+        maxTokens: args.maxTokens,
+      })
+      // Flat shape: value is the stored string (or text for workspace chunk), not a nested row object.
+      return jtext(v == null ? { found: false, ...(args.key ? { key: args.key } : {}), ...(args.id ? { id: args.id } : {}) } : { found: true, ...v })
+    } catch (e) {
+      return jtext({ found: false, ...(args.key ? { key: args.key } : {}), ...(args.id ? { id: args.id } : {}), error: e.message })
+    }
   }
 )
 
@@ -1420,12 +1438,16 @@ server.tool(
         kind: row.kind,
         memoryClass: row.memoryClass,
         evidence: row.evidence,
+        notApplicableWhen: row.notApplicableWhen,
         reason: row.reason,
         tags: row.tags,
         importance: row.importance,
         confidence: row.confidence,
         pinned: row.pinned,
         status: row.status,
+        validFrom: row.validFrom,
+        validTo: row.validTo,
+        ...(row.notYetEffective ? { notYetEffective: true } : {}),
         expiresAt: row.expiresAt,
         expired: row.expired,
         updatedAt: row.updatedAt,
@@ -1471,6 +1493,167 @@ server.tool(
     duplicateThreshold: args.duplicateThreshold,
   }))
 )
+
+// ---------------------------------------------------------------- memory:// MCP resources (read-only)
+// 提炼自 basic-memory #1394：为支持 MCP Resources 的客户端直接暴露只读 memory:// URI 视图与自动生成手册。
+if (toolAllowed('memory_status', _toolProfile)) {
+  const safeClean = (s) => stripLoneSurrogates(redactSensitive(String(s ?? '')))
+
+  server.registerResource(
+    'memory-status',
+    'memory://status',
+    {
+      title: 'dsh-memory Store Status',
+      description: 'Read-only SQLite + FTS5 + vector store health, counts, and embedding data-flow endpoints.',
+      mimeType: 'application/json',
+    },
+    async (uri) => ({
+      contents: [{
+        uri: uri.href,
+        mimeType: 'application/json',
+        text: JSON.stringify(await mem().statusAsync(), null, 2),
+      }],
+    }),
+  )
+
+  server.registerResource(
+    'memory-manual',
+    'memory://man',
+    {
+      title: 'dsh-memory Auto-Generated Tool Manual',
+      description: 'Schema-generated SYNOPSIS signatures, 4-hint safety annotations, and parameter reference for all memory_* tools.',
+      mimeType: 'text/markdown',
+    },
+    async (uri) => ({
+      contents: [{
+        uri: uri.href,
+        mimeType: 'text/markdown',
+        text: renderDomainManual({ prefix: 'memory_', lang: 'en' }),
+      }],
+    }),
+  )
+
+  server.registerResource(
+    'memory-tool-manual',
+    new ResourceTemplate('memory://man/{tool}', { list: undefined }),
+    {
+      title: 'Single Tool SYNOPSIS Manual',
+      description: 'Schema-generated SYNOPSIS and safety hints for any registered tool (e.g. memory://man/memory_recall).',
+      mimeType: 'text/markdown',
+    },
+    async (uri, variables) => {
+      const rawTool = decodeURIComponent(String(variables?.tool || '').trim())
+      const all = new Set(registryToolNames())
+      const target = all.has(rawTool)
+        ? rawTool
+        : (all.has('memory_' + rawTool) ? ('memory_' + rawTool) : null)
+      const text = target
+        ? renderToolManual(target, { lang: 'en' })
+        : `# Tool Not Found: \`${safeClean(rawTool)}\`\n\nAvailable memory tools: ${[...all].filter((n) => n.startsWith('memory_')).join(', ')}`
+      return {
+        contents: [{
+          uri: uri.href,
+          mimeType: 'text/markdown',
+          text,
+        }],
+      }
+    },
+  )
+
+  server.registerResource(
+    'memory-context',
+    new ResourceTemplate('memory://context/{scope}', { list: undefined }),
+    {
+      title: 'Working Memory Context by Scope',
+      description: 'Token-budgeted working memory Markdown assembled across Tier 1 (pinned/convention/pitfall/procedural) and active cognitive memories.',
+      mimeType: 'text/markdown',
+    },
+    async (uri, variables) => {
+      const scope = decodeURIComponent(String(variables?.scope || 'global').trim()) || 'global'
+      const assembled = await mem().assembleContextAsync({
+        scope,
+        tokenBudget: 1600,
+        includeGlobal: true,
+      })
+      return {
+        contents: [{
+          uri: uri.href,
+          mimeType: 'text/markdown',
+          text: assembled.text ? safeClean(assembled.text) : `[dsh-memory] No active memories for scope=${safeClean(scope)}.`,
+        }],
+      }
+    },
+  )
+
+  server.registerResource(
+    'memory-export',
+    new ResourceTemplate('memory://export/{scope}', { list: undefined }),
+    {
+      title: 'Markdown Export Handbook by Scope',
+      description: 'Human-readable Markdown memory export (use scope="all" for all scopes) with supersede history and read-side redaction.',
+      mimeType: 'text/markdown',
+    },
+    async (uri, variables) => {
+      const rawScope = decodeURIComponent(String(variables?.scope || 'all').trim()) || 'all'
+      const exported = await mem().exportMarkdownAsync({
+        scope: rawScope === 'all' ? undefined : rawScope,
+        includeArchived: false,
+        includeHistory: true,
+        writeFile: false,
+      })
+      return {
+        contents: [{
+          uri: uri.href,
+          mimeType: 'text/markdown',
+          text: safeClean(exported.markdown),
+        }],
+      }
+    },
+  )
+
+  server.registerResource(
+    'memory-item',
+    new ResourceTemplate('memory://item/{scope}/{key}', { list: undefined }),
+    {
+      title: 'Single Cognitive Memory Item',
+      description: 'Read-only inspection (touch=false, includeHistory=true) of an active cognitive memory by scope and key.',
+      mimeType: 'application/json',
+    },
+    async (uri, variables) => {
+      const scope = decodeURIComponent(String(variables?.scope || 'global').trim()) || 'global'
+      const key = decodeURIComponent(String(variables?.key || '').trim())
+      const row = key
+        ? await mem().recallAsync(key, scope, { touch: false, includeHistory: true })
+        : null
+      const sanitized = row
+        ? {
+            found: true,
+            ...row,
+            value: safeClean(row.value),
+            reason: row.reason ? safeClean(row.reason) : row.reason,
+            evidence: typeof row.evidence === 'string' ? safeClean(row.evidence) : row.evidence,
+            notApplicableWhen: row.notApplicableWhen ? safeClean(row.notApplicableWhen) : row.notApplicableWhen,
+            ...(Array.isArray(row.history)
+              ? {
+                  history: row.history.map((h) => ({
+                    ...h,
+                    value: safeClean(h.value),
+                    reason: h.reason ? safeClean(h.reason) : h.reason,
+                  })),
+                }
+              : {}),
+          }
+        : { found: false, scope, key }
+      return {
+        contents: [{
+          uri: uri.href,
+          mimeType: 'application/json',
+          text: JSON.stringify(sanitized, null, 2),
+        }],
+      }
+    },
+  )
+}
 
 // ---------------------------------------------------------------- build status
 // build_run reported results but there was no way to re-read them, so an agent that lost the

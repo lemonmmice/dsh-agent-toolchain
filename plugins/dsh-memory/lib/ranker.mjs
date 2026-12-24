@@ -138,7 +138,19 @@ export function cognitiveActivation(memory = {}, now = Date.now()) {
   const expiresAt = rawExpiry == null || rawExpiry === ""
     ? null
     : (typeof rawExpiry === "string" ? Date.parse(rawExpiry) : Number(rawExpiry));
-  const expiredPenalty = expiresAt != null && Number.isFinite(expiresAt) && expiresAt <= current ? 0.35 : 1.0;
+  const rawValidTo = memory?.validToMs ?? memory?.validTo;
+  const validTo = rawValidTo == null || rawValidTo === ""
+    ? null
+    : (typeof rawValidTo === "string" ? Date.parse(rawValidTo) : Number(rawValidTo));
+  const rawValidFrom = memory?.validFromMs ?? memory?.validFrom;
+  const validFrom = rawValidFrom == null || rawValidFrom === ""
+    ? null
+    : (typeof rawValidFrom === "string" ? Date.parse(rawValidFrom) : Number(rawValidFrom));
+  const isExpired = (expiresAt != null && Number.isFinite(expiresAt) && expiresAt <= current)
+    || (validTo != null && Number.isFinite(validTo) && validTo <= current);
+  const notYetEffective = !isExpired && validFrom != null && Number.isFinite(validFrom) && validFrom > current;
+  // Graphiti #2012：未来 validTo > current 不扣分；尚未到生效期的 validFrom > current 温和折算 0.75x，不压过当前生效规则。
+  const expiredPenalty = isExpired ? 0.35 : (notYetEffective ? 0.75 : 1.0);
   const activation = Math.min(
     1.5,
     recency * reinforcement * importanceFactor * confidenceFactor * expiredPenalty,
@@ -150,6 +162,7 @@ export function cognitiveActivation(memory = {}, now = Date.now()) {
     importanceFactor,
     confidenceFactor,
     expiredPenalty,
+    notYetEffective,
     ageDays,
   };
 }

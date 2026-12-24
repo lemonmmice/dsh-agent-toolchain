@@ -28,6 +28,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -78,6 +79,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": true
     },
     "execution": {
@@ -146,6 +148,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -191,6 +194,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": true
     },
     "execution": {
@@ -297,6 +301,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": true
     },
     "execution": {
@@ -378,6 +383,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -398,7 +404,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -430,7 +439,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -450,7 +462,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -719,6 +734,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": true
     },
     "execution": {
@@ -1063,6 +1079,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": true
     },
     "execution": {
@@ -1122,6 +1139,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": true
     },
     "execution": {
@@ -1255,7 +1273,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -1303,6 +1324,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -1345,7 +1367,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -1404,6 +1429,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -1614,6 +1640,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": true
     },
     "execution": {
@@ -1670,6 +1697,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -1685,7 +1713,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -1725,6 +1756,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -1762,7 +1794,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -1803,7 +1838,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -1852,7 +1890,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -1941,6 +1982,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -2008,6 +2050,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -2067,6 +2110,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -2134,6 +2178,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -2189,6 +2234,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -2267,6 +2313,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -2332,6 +2379,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -2347,7 +2395,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -2369,6 +2420,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -2386,6 +2438,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": false
     },
     "execution": {
@@ -2406,7 +2459,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -2429,7 +2485,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -2480,6 +2539,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": false
     },
     "execution": {
@@ -2527,6 +2587,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": true,
       "openWorldHint": false
     },
     "execution": {
@@ -2578,6 +2639,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": true
     },
     "execution": {
@@ -2793,6 +2855,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": true
     },
     "execution": {
@@ -2848,6 +2911,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": true
     },
     "execution": {
@@ -2935,7 +2999,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -2943,7 +3010,7 @@
   },
   {
     "name": "memory_save",
-    "description": "Save a cross-session memory. kind describes use (fact / convention / decision / debug / procedural / pitfall for verified dead-ends and anti-patterns); memoryClass=fact commits to structured SQLite immediately, while memoryClass=semantic stores an insight or pitfall and queues vectorization. Deterministically anchors relative dates at write time, supports notApplicableWhen scope guards and opt-in dedupe=true auto-merging, and rejects fullwidth/CJK/ASCII credentials fail-closed.",
+    "description": "Save a cross-session memory. kind describes use (fact / convention / decision / debug / procedural / pitfall for verified dead-ends and anti-patterns); memoryClass=fact commits to structured SQLite immediately, while memoryClass=semantic stores an insight or pitfall and queues vectorization. Supports bi-temporal fact windows (validFrom / validTo with monotonic supersede clamping and automatic protection against misclassifying soft task deadlines like 'by the end of Q3' as ttlDays), deterministic relative-date anchoring, notApplicableWhen scope guards, opt-in dedupe=true auto-merging, and fail-closed credential rejection.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3012,6 +3079,14 @@
         "anchorDates": {
           "description": "Optional: deterministically annotate relative dates (outside code spans) with (YYYY-MM-DD) anchored to write time (default true)",
           "type": "boolean"
+        },
+        "validFrom": {
+          "description": "Optional bi-temporal fact start date/time (ISO-8601 or YYYY-MM-DD; future rules remain active with notYetEffective=true)",
+          "type": "string"
+        },
+        "validTo": {
+          "description": "Optional bi-temporal fact end date/time (ISO-8601 or YYYY-MM-DD; stays active while in the future and clamps monotonically on supersede)",
+          "type": "string"
         }
       },
       "required": [
@@ -3023,6 +3098,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": false
     },
     "execution": {
@@ -3031,7 +3107,7 @@
   },
   {
     "name": "memory_recall",
-    "description": "Read an active cognitive memory or expand a truncated workspace chunk in full: look up by key+scope or by the id (mem_* / file:*#n) returned from memory_search. toFile=true writes the full content to a local file and returns filePath to preserve prompt prefix cache. includeHistory=true follows the supersede chain.",
+    "description": "Read an active cognitive memory or expand a workspace file/chunk: look up by key+scope or by id (mem_*, file:*#n, or file:<path>). Supports section-level slicing (handles literal '/' headings like \"CI/CD\", nested \"Parent/Child\" paths, and \"Decisions[1]\" 0-based duplicate disambiguation), 1-based lines ranges (\"10-50\", \"50-\"), and maxTokens budget caps with nextStartLine continuation cursors. toFile=true writes full content to disk to preserve prompt prefix cache; includeHistory=true follows the supersede chain.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3058,12 +3134,27 @@
         "toFile": {
           "description": "When true, write the full untruncated record/chunk to a local Markdown file and return filePath instead of inlining large text (default false)",
           "type": "boolean"
+        },
+        "section": {
+          "description": "Optional Markdown heading or nested path selector (e.g. \"CI/CD\", \"Architecture/Decisions\", or \"Decisions[1]\" for 0-based duplicate headings)",
+          "type": "string"
+        },
+        "lines": {
+          "description": "Optional 1-based line range slice (e.g. \"10-50\", \"50-\", \"-30\" or \"25\"), composable with section",
+          "type": "string"
+        },
+        "maxTokens": {
+          "description": "Optional token budget cap; truncates cleanly on line boundaries and returns hasMore, nextStartLine and an actionable continueHint",
+          "type": "number"
         }
       },
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -3078,7 +3169,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -3111,6 +3205,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": true,
       "openWorldHint": false
     },
     "execution": {
@@ -3171,7 +3266,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -3205,7 +3303,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -3233,6 +3334,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": true
     },
     "execution": {
@@ -3270,6 +3372,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": false
     },
     "execution": {
@@ -3294,7 +3397,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -3318,7 +3424,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -3349,7 +3458,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -3373,7 +3485,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -3483,7 +3598,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -3584,6 +3702,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -3629,6 +3748,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -3717,6 +3837,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": false
     },
     "execution": {
@@ -3743,6 +3864,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -3760,6 +3882,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": false
     },
     "execution": {
@@ -3780,7 +3903,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -3828,6 +3954,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -3881,6 +4008,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": true,
       "openWorldHint": false
     },
     "execution": {
@@ -3896,7 +4024,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -3958,6 +4089,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": false
     },
     "execution": {
@@ -3997,7 +4129,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -4028,7 +4163,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -4074,7 +4212,10 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     },
     "execution": {
       "taskSupport": "forbidden"
@@ -4133,6 +4274,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
+      "idempotentHint": false,
       "openWorldHint": false
     },
     "execution": {
@@ -4163,6 +4305,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": true
     },
     "execution": {
@@ -4197,6 +4340,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": true
     },
     "execution": {
@@ -4242,6 +4386,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": false
     },
     "execution": {
@@ -4267,6 +4412,7 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": true
     },
     "execution": {

@@ -10,7 +10,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { MemoryStorageV2 } from "./storage-v2.mjs";
 import { rrfFuse, cognitiveActivation, applyDiversityAndCap } from "./ranker.mjs";
-import { assembleWorkingMemory, decorateMemory, isBusyError } from "./memory.mjs";
+import { assembleWorkingMemory, decorateMemory, executeRecallWithSlice } from "./memory.mjs";
 
 const storage = new MemoryStorageV2({
   dataDir: workerData.dataDir,
@@ -253,42 +253,16 @@ function search(message) {
 }
 
 function recall(message) {
-  const includeHistory = message.includeHistory === true;
-  const touch = message.touch !== false;
-  const id = typeof message.targetId === "string" && message.targetId.trim() ? message.targetId.trim() : null;
-  if (id) {
-    if (id.startsWith("file:")) {
-      const chunk = storage.getChunkById(id);
-      return chunk ? { sourceType: "workspace", ...chunk } : null;
-    }
-    let byId = null;
-    try {
-      byId = storage.getMemoryById(id, { touch, includeHistory });
-    } catch (error) {
-      if (touch && isBusyError(error)) {
-        byId = storage.getMemoryById(id, { touch: false, includeHistory });
-      } else {
-        throw error;
-      }
-    }
-    if (byId) return { sourceType: "memory", ...decorateMemory(byId) };
-    const chunk = storage.getChunkById(id);
-    if (chunk) return { sourceType: "workspace", ...chunk };
-    return null;
-  }
-  if (!message.key) return null;
-  let memory;
-  try {
-    memory = storage.getActiveMemory(message.key, message.scope, { touch, includeHistory });
-  } catch (error) {
-    // 写锁忙时读不能失败：放弃 touch 计数，重试一次纯读。
-    if (touch && isBusyError(error)) {
-      memory = storage.getActiveMemory(message.key, message.scope, { touch: false, includeHistory });
-    } else {
-      throw error;
-    }
-  }
-  return decorateMemory(memory);
+  return executeRecallWithSlice(storage, {
+    key: message.key ?? null,
+    targetId: message.targetId ?? null,
+    scope: message.scope || "global",
+    includeHistory: message.includeHistory === true,
+    touch: message.touch !== false,
+    section: message.section ?? null,
+    lines: message.lines ?? null,
+    maxTokens: message.maxTokens ?? null,
+  });
 }
 
 parentPort.on("message", async (message) => {

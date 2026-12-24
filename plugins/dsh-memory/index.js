@@ -35,7 +35,7 @@ import {
 } from './lib/prompt-safety.mjs'
 import { buildProducer } from '../../lib/failure-provenance.mjs'
 // W1：描述/参数结构收进单一真源 lib/tool-registry.mjs（名字仍字面量留在各 defineTool 的 name）。
-import { dshParameters, dshDescription } from '../../lib/tool-registry.mjs'
+import { dshParameters, dshDescription, renderToolManual, renderDomainManual, registryToolNames } from '../../lib/tool-registry.mjs'
 
 export const name = 'dsh-memory'
 
@@ -62,8 +62,8 @@ const BASE_GUIDANCE =
   '批内清扫已删除文件；敏感文件 fail-closed 跳过）；' +
   'memory_search(query) 是混合检索：向量 + BM25 经 RRF 融合，记忆再乘认知激活，最后 MMR 多样性重排，' +
   '每条命中带 id/chunkId、sourceType（workspace/memory）、行号、符号/标题与可解释 scoreBreakdown（长片段默认截断在 400 字以保护上下文窗口）；' +
-  '当命中项 truncated=true 需要看完整函数或完整证据时，用 memory_recall(id=命中的id) 无损展开全文，超长内容可加 toFile=true 旁路落盘读取以保住 Prefix Cache；' +
-  'memory_save / memory_recall / memory_forget / memory_list 管理六类认知记忆（fact、convention、decision、debug、procedural、pitfall 已证伪避坑）：' +
+  '当命中项 truncated=true 需要看完整函数或完整证据时，用 memory_recall(id=命中的id) 无损展开全文（也支持 section="章节名/路径"、lines="起-止" 或 maxTokens 按需切片续读），超长内容可加 toFile=true 旁路落盘读取以保住 Prefix Cache；' +
+  'memory_save / memory_recall / memory_forget / memory_list 管理六类认知记忆（fact、convention、decision、debug、procedural、pitfall 已证伪避坑），并支持 validFrom / validTo 双时态事实有效期：' +
   '踩过已证伪的死胡同或环境大坑请用 kind="pitfall"（可附 notApplicableWhen 不适用条件，长效低衰减防后续会话重蹈覆辙）；' +
   '写入时默认自动锚定非代码段中的相对日期（昨天/上周五 -> YYYY-MM-DD），传 dedupe=true 可对高重合内容自动强化归并，同 key 更新形成取代链；' +
   'memory_context 按 Token 预算把置顶/约定/流程、query 相关、认知激活三层装配成可直接注入 prompt 的 Markdown；' +
@@ -123,6 +123,13 @@ function searchHitView(hit) {
       expiresAt: row.expiresAt == null || row.expiresAt === ''
         ? null
         : (typeof row.expiresAt === 'string' ? row.expiresAt : new Date(Number(row.expiresAt)).toISOString()),
+      validFrom: row.validFrom == null || row.validFrom === ''
+        ? null
+        : (typeof row.validFrom === 'string' ? row.validFrom : new Date(Number(row.validFrom)).toISOString()),
+      validTo: row.validTo == null || row.validTo === ''
+        ? null
+        : (typeof row.validTo === 'string' ? row.validTo : new Date(Number(row.validTo)).toISOString()),
+      ...(row.notYetEffective ? { notYetEffective: true } : {}),
       activation: breakdown.activation ?? null,
       scoreBreakdown: breakdown,
     }
@@ -338,6 +345,10 @@ const tools = () => [
           id: { type: 'string' }, kind: { type: 'string' }, memoryClass: { type: 'string' }, scope: { type: 'string' },
           hasVector: { type: 'boolean' },
           expiresAt: { type: 'string' },
+          validFrom: { type: 'string' },
+          validTo: { type: 'string' },
+          notYetEffective: { type: 'boolean' },
+          temporalGuardNote: { type: 'string' },
           notApplicableWhen: { type: 'string' },
           deduped: { type: 'boolean' },
           mergedIntoKey: { type: 'string' },
@@ -359,8 +370,11 @@ const tools = () => [
         const kindText = value.kind === 'pitfall' ? '⛔ pitfall/避坑' : value.kind
         const lines = ['已记住：' + value.key + (kindText ? '（' + kindText + '）' : '') + (value.memoryClass ? ' [' + value.memoryClass + ']' : '')]
         if (value.notApplicableWhen) lines.push('不适用边界：' + truncateSafe(stripLoneSurrogates(value.notApplicableWhen), 200))
+        if (value.notYetEffective && value.validFrom) lines.push('⏳ 双时态待生效：validFrom=' + value.validFrom)
+        if (value.validTo) lines.push('双时态计划失效：validTo=' + value.validTo)
+        if (value.temporalGuardNote) lines.push('🛡 时态护栏：检测到项目排期软截止期，已自动保留为长期有效（避免误设 ttlDays 到期自毁）')
         if (value.memoryClass === 'semantic' && !value.hasVector) lines.push('已写入 SQLite，已加入向量队列。默认使用本地全文检索。')
-        if (value.scope) lines.push('scope=' + value.scope + (value.expiresAt ? '  expiresAt=' + value.expiresAt : '  （永不过期）'))
+        if (value.scope) lines.push('scope=' + value.scope + (value.expiresAt ? '  expiresAt=' + value.expiresAt : (value.validTo ? '  validTo=' + value.validTo : '  （永不过期）')))
         if (value.supersededIds && value.supersededIds.length) {
           lines.push('已取代 ' + value.supersededIds.length + ' 条旧版本（memory_recall(includeHistory=true) 可回溯）')
         }
@@ -391,6 +405,8 @@ const tools = () => [
           supersedes: args.supersedes,
           dedupe: args.dedupe,
           anchorDates: args.anchorDates,
+          validFrom: args.validFrom,
+          validTo: args.validTo,
           source: buildProducer({ runtime: 'dsh' }),
         })
         recordSessionMemorySave()
@@ -412,16 +428,29 @@ const tools = () => [
           found: { type: 'boolean' }, id: { type: 'string' }, sourceType: { type: 'string' },
           key: { type: 'string' }, value: { type: 'string' }, text: { type: 'string' },
           relPath: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' },
+          totalLines: { type: 'integer' }, hasMore: { type: 'boolean' }, nextStartLine: { type: 'integer' },
+          continueHint: { type: 'string' }, matchedSection: { type: 'object', additionalProperties: true },
+          sectionNotFound: { type: 'boolean' }, requestedSection: { type: 'string' },
+          availableSections: { type: 'array', items: { type: 'string' } },
           filePath: { type: 'string' }, writtenBytes: { type: 'integer' }, totalChars: { type: 'integer' },
           kind: { type: 'string' }, reason: { type: 'string' }, scope: { type: 'string' },
           source: { type: 'object', additionalProperties: true },
           expiresAt: { type: 'string' }, expiresAtMs: { type: 'number' },
+          validFrom: { type: 'string' }, validFromMs: { type: 'number' },
+          validTo: { type: 'string' }, validToMs: { type: 'number' },
+          notYetEffective: { type: 'boolean' },
           expired: { type: 'boolean' }, accessCount: { type: 'number' },
           history: { type: 'array', items: { type: 'object', additionalProperties: true } },
         },
       },
       render: (_args, value) => {
-        if (!value.found) return [{ type: 'text', text: '没有找到记录：' + (value.id || value.key || '(未提供 key 或 id)') }]
+        if (!value.found) return [{ type: 'text', text: '没有找到记录：' + (value.error || value.id || value.key || '(未提供 key 或 id)') }]
+        if (value.sectionNotFound) {
+          const avail = Array.isArray(value.availableSections) && value.availableSections.length
+            ? '；可用章节：' + value.availableSections.join('、')
+            : '（当前记录无 Markdown 标题章节）'
+          return [{ type: 'text', text: `未找到章节 "${value.requestedSection || ''}"${avail}` }]
+        }
         if (value.filePath) {
           const label = value.sourceType === 'workspace'
             ? ('工作区分块 ' + (value.relPath || value.id))
@@ -431,15 +460,20 @@ const tools = () => [
             text: `已无损旁路展开 ${label} 到本地文件：${value.filePath}（共 ${value.totalChars ?? '?'} 字符 / ${value.writtenBytes ?? '?'} 字节，未内联灌入对话以保护 Prefix Cache）。`,
           }]
         }
+        const continueFooter = value.hasMore && value.continueHint
+          ? `\n…（已输出至 L${value.endLine ?? '?'} / 共 ${value.totalLines ?? '?'} 行；续读请调用：${value.continueHint}）`
+          : ''
         if (value.sourceType === 'workspace') {
           const range = Number.isFinite(Number(value.startLine))
             ? (' L' + value.startLine + (Number.isFinite(Number(value.endLine)) ? '-L' + value.endLine : ''))
             : ''
+          const secBadge = value.matchedSection?.headingPath ? ` · § ${value.matchedSection.headingPath}` : ''
           return [{
             type: 'text',
-            text: `[workspace] ${value.relPath || value.absPath || value.id}${range}` +
+            text: `[workspace] ${value.relPath || value.absPath || value.id}${range}${secBadge}` +
               (value.symbolName ? ` · ${value.symbolName}` : '') +
-              '\n' + neutralizeUntrustedBoundary(redactSensitive(String(value.text ?? ''))),
+              '\n' + neutralizeUntrustedBoundary(redactSensitive(String(value.text ?? ''))) +
+              continueFooter,
           }]
         }
         const meta = {
@@ -447,14 +481,21 @@ const tools = () => [
           kind: value.kind,
           reason: value.reason,
           ...(value.notApplicableWhen ? { notApplicableWhen: value.notApplicableWhen } : {}),
+          ...(value.matchedSection?.headingPath ? { section: value.matchedSection.headingPath } : {}),
+          ...(Number.isFinite(Number(value.startLine)) && Number.isFinite(Number(value.totalLines))
+            ? { lines: `${value.startLine}-${value.endLine}/${value.totalLines}` }
+            : {}),
           scope: value.scope,
           source: value.source,
+          ...(value.validFrom ? { validFrom: value.validFrom } : {}),
+          ...(value.validTo ? { validTo: value.validTo } : {}),
+          ...(value.notYetEffective ? { notYetEffective: true } : {}),
           expiresAt: value.expiresAt,
           expired: value.expired,
           accessCount: value.accessCount,
         }
         const safeVal = neutralizeUntrustedBoundary(redactSensitive(String(value.value ?? '')))
-        const lines = [(value.key || value.id) + ' = ' + safeVal, JSON.stringify(meta)]
+        const lines = [(value.key || value.id) + ' = ' + safeVal + continueFooter, JSON.stringify(meta)]
         if (Array.isArray(value.history) && value.history.length) {
           lines.push('历史版本（旧 → 更旧）：')
           for (const row of value.history) {
@@ -469,21 +510,28 @@ const tools = () => [
       if (!args.key && !args.id) {
         return { found: false, error: 'memory_recall 需要提供 key 或 id' }
       }
-      const r = await mem().recallAsync(args.key, args.scope || 'global', {
-        id: args.id,
-        includeHistory: args.includeHistory === true,
-        touch: args.touch !== false,
-        toFile: args.toFile === true,
-      })
-      if (!r) return { found: false, ...(args.key ? { key: args.key } : {}), ...(args.id ? { id: args.id } : {}) }
-      if (args.toFile === true && r.filePath) {
-        // toFile 旁路模式下只返回路径与摘要预览，避免把数千字正文再重复塞回工具 JSON
-        const copy = { ...r }
-        if (typeof copy.value === 'string' && copy.value.length > 300) copy.value = truncateSafe(redactSensitive(copy.value), 300) + '…（全文已写入 filePath）'
-        if (typeof copy.text === 'string' && copy.text.length > 300) copy.text = truncateSafe(redactSensitive(copy.text), 300) + '…（全文已写入 filePath）'
-        return { found: true, ...copy }
+      try {
+        const r = await mem().recallAsync(args.key, args.scope || 'global', {
+          id: args.id,
+          includeHistory: args.includeHistory === true,
+          touch: args.touch !== false,
+          toFile: args.toFile === true,
+          section: args.section,
+          lines: args.lines,
+          maxTokens: args.maxTokens,
+        })
+        if (!r) return { found: false, ...(args.key ? { key: args.key } : {}), ...(args.id ? { id: args.id } : {}) }
+        if (args.toFile === true && r.filePath) {
+          // toFile 旁路模式下只返回路径与摘要预览，避免把数千字正文再重复塞回工具 JSON
+          const copy = { ...r }
+          if (typeof copy.value === 'string' && copy.value.length > 300) copy.value = truncateSafe(redactSensitive(copy.value), 300) + '…（全文已写入 filePath）'
+          if (typeof copy.text === 'string' && copy.text.length > 300) copy.text = truncateSafe(redactSensitive(copy.text), 300) + '…（全文已写入 filePath）'
+          return { found: true, ...copy }
+        }
+        return { found: true, ...r }
+      } catch (e) {
+        return { found: false, ...(args.key ? { key: args.key } : {}), ...(args.id ? { id: args.id } : {}), error: e.message }
       }
-      return { found: true, ...r }
     },
   }),
   defineTool({
@@ -641,8 +689,9 @@ const tools = () => [
         if (!rows.length) return [{ type: 'text', text: '没有匹配的记忆（可按 scope/kind/tag 放宽条件，或 includeExpired=true）。' }]
         const lines = rows.map((row, i) =>
           '\n[' + (i + 1) + '] ' + (row.scope || 'global') + '/' + row.key + ' [' + (row.memoryClass || 'fact') + '] (' + (row.kind === 'pitfall' ? '⛔ pitfall' : (row.kind || 'fact')) + ')' +
-          (row.pinned ? ' [pinned]' : '') + (row.expired ? ' [expired]' : '') +
+          (row.pinned ? ' [pinned]' : '') + (row.notYetEffective ? ' [⏳待生效]' : '') + (row.expired ? ' [expired]' : '') +
           '  importance=' + row.importance + ' confidence=' + row.confidence +
+          (row.validTo ? '  validTo=' + row.validTo : '') +
           (row.expiresAt ? '  expiresAt=' + row.expiresAt : '') +
           (row.notApplicableWhen ? '\n    [不适用条件：' + truncateSafe(neutralizeUntrustedBoundary(redactSensitive(String(row.notApplicableWhen))), 140) + ']' : '') +
           '\n    ' + truncateSafe(neutralizeUntrustedBoundary(redactSensitive(String(row.value || '').replace(/\s*\n\s*/g, ' '))), 300))
@@ -679,6 +728,9 @@ const tools = () => [
           confidence: row.confidence,
           pinned: row.pinned,
           status: row.status,
+          validFrom: row.validFrom,
+          validTo: row.validTo,
+          ...(row.notYetEffective ? { notYetEffective: true } : {}),
           expiresAt: row.expiresAt,
           expired: row.expired,
           updatedAt: row.updatedAt,
@@ -940,6 +992,20 @@ export async function handleMemorySlashCommand(invocation, ctx = null) {
   const action = sub.toLowerCase()
 
   try {
+    if (action === 'man' || (action === 'help' && argText)) {
+      if (!argText) {
+        return { kind: 'success', text: renderDomainManual({ prefix: 'memory_', lang: 'zh' }) }
+      }
+      const allNames = new Set(registryToolNames())
+      const normalized = allNames.has(argText)
+        ? argText
+        : (allNames.has('memory_' + argText) ? ('memory_' + argText) : null)
+      if (!normalized) {
+        return { kind: 'error', text: `未找到工具 "${argText}"。可用 memory 工具：${[...allNames].filter((n) => n.startsWith('memory_')).join(', ')}` }
+      }
+      return { kind: 'success', text: renderToolManual(normalized, { lang: 'zh' }) }
+    }
+
     if (action === 'help' || action === '?') {
       return {
         kind: 'success',
@@ -953,6 +1019,7 @@ export async function handleMemorySlashCommand(invocation, ctx = null) {
           '  /memory consolidate [apply] — 预览（默认）或执行（加 apply）过期/重复/陈旧记忆整合',
           '  /memory vectorize           — 立即处理待向量化的 semantic 记忆队列',
           '  /memory export [scope]      — 导出人类可读的 Markdown 记忆原件手册（含取代历史链与读侧脱敏）',
+          '  /memory man [tool]          — 查看由注册表自动生成的工具调用签名（SYNOPSIS）与安全提示手册',
         ].join('\n'),
       }
     }
@@ -1154,6 +1221,9 @@ function makeWebRoutes(ctx) {
             id,
             includeHistory: q.get('includeHistory') === '1',
             touch: false,
+            section: q.get('section') || undefined,
+            lines: q.get('lines') || undefined,
+            maxTokens: q.get('maxTokens') ? Number(q.get('maxTokens')) : undefined,
           })
           writeJson(res, 200, r ? { found: true, ...r } : { found: false })
           return
