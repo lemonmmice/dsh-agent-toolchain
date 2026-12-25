@@ -1,6 +1,9 @@
 ---
 name: dsh-build-check
 description: 用 dsh 构建与编译集检查验证 .NET / WPF 改动：build_run（带 runId、可后台）→ build_errors / build_status → build_compile_check 确认新文件真的进了编译集（legacy .csproj 不会自动包含新 .cs）。Use after changing C# / XAML code to confirm it compiles and that new files are actually compiled. Triggers：编译一下、构建、能不能编过、新文件没生效、MSBuild 报错。
+recommended_profile: build
+allowed_tools: [toolchain_status, build_run, build_status, build_errors, build_compile_check]
+side_effect_tools: [build_run]
 ---
 
 # 构建与编译集

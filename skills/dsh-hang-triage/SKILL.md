@@ -1,6 +1,9 @@
 ---
 name: dsh-hang-triage
 description: 桌面客户端卡死 / 无响应的取证：正在卡就先 perf_dump 保留现场（不要先重启）；偶发卡死用 hang_run 监测并自动收证据包；再用 hang_packs / hang_pack / hang_analyze 看线程栈并映射到源码。Use when the desktop client freezes, stops responding, or a hang dump needs analysis. Triggers：卡死、无响应、假死、界面不动了、hang、分析 dump。
+recommended_profile: hang,perf
+allowed_tools: [toolchain_status, perf_dump, hang_run, hang_status, hang_stop, hang_packs, hang_pack, hang_analyze, hang_delete]
+side_effect_tools: [perf_dump, hang_run, hang_stop, hang_analyze, hang_delete]
 ---
 
 # 卡死取证

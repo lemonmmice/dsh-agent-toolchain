@@ -118,6 +118,7 @@ process.on("message", async (message) => {
             ...decorateMemory(saved, nowMs),
             deduped: false,
             ...(metadata.temporalGuardNote ? { temporalGuardNote: metadata.temporalGuardNote } : {}),
+            ...(metadata.unicodeSanitized ? { unicodeSanitized: metadata.unicodeSanitized } : {}),
             potentialConflicts: conflicts,
             supersededIds: Array.isArray(saved.supersededIds) ? saved.supersededIds : [],
           };

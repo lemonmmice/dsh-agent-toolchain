@@ -5,6 +5,8 @@ import { join, dirname, resolve, relative, isAbsolute } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
+import { sanitizeInvisibleUnicode, stripInvisibleUnicode } from '../../lib/unicode-safety.mjs'
+import { loadBundledWorkflowSkills } from '../../lib/workflow-skills.mjs'
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 const MAX_TEXT_CHARS = 60000
@@ -130,7 +132,7 @@ export function createDevelopmentRuntime(options) {
     let remaining = MAX_TEXT_CHARS
     let outputTruncated = false
     result.filter.lines = result.filter.lines.slice(0, maxLines).map(line => {
-      const raw = String(line.raw).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+      const raw = stripInvisibleUnicode(String(line.raw)).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
       const limited = raw.slice(0, remaining)
       remaining -= limited.length
       outputTruncated ||= limited.length < raw.length
@@ -139,21 +141,83 @@ export function createDevelopmentRuntime(options) {
     return { ...result, outputTruncated }
   }
   async function skills(args, signal) {
-    if (!skillProvider) {
-      const plugin = await importPackage('dotnet-skills')
-      plugin.apply({ skills: { registerProvider(factory) { skillProvider = factory() } } })
+    const bundled = loadBundledWorkflowSkills()
+    if (args.name !== undefined && bundled.has(args.name)) {
+      const spec = bundled.get(args.name)
+      return {
+        name: spec.name,
+        description: spec.description,
+        source: 'dsh-bundled-workflow',
+        recommendedProfile: spec.recommendedProfile,
+        allowedTools: spec.allowedTools,
+        sideEffectTools: spec.sideEffectTools,
+        resourceBase: spec.resourceBase,
+        content: spec.renderedContent.slice(0, MAX_TEXT_CHARS),
+        truncated: spec.renderedContent.length > MAX_TEXT_CHARS,
+      }
     }
-    const candidates = await skillProvider.list({ signal })
+
+    let candidates = []
+    try {
+      if (!skillProvider) {
+        const plugin = await importPackage('dotnet-skills')
+        plugin.apply({ skills: { registerProvider(factory) { skillProvider = factory() } } })
+      }
+      candidates = await skillProvider.list({ signal })
+    } catch (err) {
+      if (args.name !== undefined || err.code !== 'DEV_DEPENDENCY_MISSING' || bundled.size === 0) {
+        throw err
+      }
+    }
+
     if (args.name !== undefined) {
       const candidate = candidates.find(item => item.name === args.name)
-      if (!candidate) throw fail('Unknown .NET skill name', 'DEV_SKILL_NOT_FOUND')
+      if (!candidate) throw fail('Unknown .NET or DSH workflow skill name', 'DEV_SKILL_NOT_FOUND')
       const definition = await skillProvider.get(candidate, { signal })
-      return { name: definition.name, description: definition.description, resourceBase: definition.resourceBase, content: definition.content.slice(0, MAX_TEXT_CHARS), truncated: definition.content.length > MAX_TEXT_CHARS }
+      const nameSan = sanitizeInvisibleUnicode(definition.name)
+      const descSan = sanitizeInvisibleUnicode(definition.description)
+      const contentSan = sanitizeInvisibleUnicode(definition.content)
+      const totalStripped = nameSan.strippedCount + descSan.strippedCount + contentSan.strippedCount
+      const categories = [...new Set([...nameSan.categories, ...descSan.categories, ...contentSan.categories])]
+      return {
+        name: nameSan.text,
+        description: descSan.text,
+        resourceBase: definition.resourceBase,
+        content: contentSan.text.slice(0, MAX_TEXT_CHARS),
+        truncated: contentSan.text.length > MAX_TEXT_CHARS,
+        ...(totalStripped > 0
+          ? {
+              unicodeWarning: {
+                strippedCount: totalStripped,
+                categories,
+                message: contentSan.warning || descSan.warning || nameSan.warning,
+              },
+            }
+          : {}),
+      }
     }
     const query = String(args.query || '').toLowerCase()
     const limit = integer(args.limit, 15, 1, 50, 'limit')
-    const matches = candidates.filter(item => `${item.name} ${item.description}`.toLowerCase().includes(query))
-    return { total: matches.length, skills: matches.slice(0, limit).map(item => ({ name: item.name, description: item.description })), truncated: matches.length > limit }
+    const bundledItems = [...bundled.values()].map(spec => ({
+      name: spec.name,
+      description: spec.description,
+      source: 'dsh-bundled-workflow',
+      recommendedProfile: spec.recommendedProfile,
+      allowedTools: spec.allowedTools,
+      sideEffectTools: spec.sideEffectTools,
+    }))
+    const externalItems = candidates.map(item => ({
+      name: stripInvisibleUnicode(item.name),
+      description: stripInvisibleUnicode(item.description),
+    }))
+    const seen = new Set()
+    const merged = []
+    for (const item of [...bundledItems, ...externalItems]) {
+      if (seen.has(item.name)) continue
+      seen.add(item.name)
+      if (`${item.name} ${item.description}`.toLowerCase().includes(query)) merged.push(item)
+    }
+    return { total: merged.length, skills: merged.slice(0, limit), truncated: merged.length > limit }
   }
   async function encodedFile(args, signal, edit) {
     if (edit && args.allowWrite !== true) throw fail('dev_edit requires allowWrite=true', 'DEV_WRITE_NOT_ALLOWED')
@@ -187,8 +251,25 @@ export function createDevelopmentRuntime(options) {
         const limit = integer(args.limit, 200, 1, 1000, 'limit')
         const lines = opened.text.split(/\r\n|\n|\r/)
         if (lines.at(-1) === '') lines.pop()
-        const content = lines.slice(offset - 1, offset - 1 + limit).join('\n')
-        return { ...metadata, offset, totalLines: lines.length, content: content.slice(0, MAX_TEXT_CHARS), truncated: offset - 1 + limit < lines.length || content.length > MAX_TEXT_CHARS }
+        const rawSlice = lines.slice(offset - 1, offset - 1 + limit).join('\n')
+        // P0：仅净化交付给模型的展示文本，sha256 仍取自磁盘原始字节（保证 dev_edit expectedHash 完整性零影响）
+        const san = sanitizeInvisibleUnicode(rawSlice)
+        return {
+          ...metadata,
+          offset,
+          totalLines: lines.length,
+          content: san.text.slice(0, MAX_TEXT_CHARS),
+          truncated: offset - 1 + limit < lines.length || san.text.length > MAX_TEXT_CHARS,
+          ...(!san.clean
+            ? {
+                unicodeWarning: {
+                  strippedCount: san.strippedCount,
+                  categories: san.categories,
+                  message: san.warning,
+                },
+              }
+            : {}),
+        }
       }
       const oldText = required(args.oldText, 'oldText').replace(/\r\n|\r/g, '\n')
       const newText = required(args.newText, 'newText', true).replace(/\r\n|\r/g, '\n')

@@ -58,6 +58,8 @@ import { resolveQueryConditions, realtimeProcessName } from '../lib/capture-filt
 import { buildQueryView, freshnessNote, callerAttributionNote, retentionNote } from '../plugins/dsh-api-visualizer/lib/query-view.mjs'
 import { attachInlineImage } from './inline-image.mjs'
 import { makeToolTrace, wrapToolArgs } from '../lib/tool-trace.mjs'
+import { makeStuckDetector } from '../lib/stuck-detector.mjs'
+import { createWorkflowToolGuard } from '../lib/workflow-skills.mjs'
 import { makeOutputBudget, outputMaxTokens } from '../lib/output-budget.mjs'
 import { createJevClient, parseJevArguments } from '../lib/jev-client.mjs'
 import { makeJevUiController } from '../lib/jev-ui.mjs'
@@ -83,13 +85,21 @@ const server = new McpServer({
   version: '0.4.0',
 })
 
-// W2 —— 工具调用追踪（见 CODEX-STEAL-ANALYSIS-20260916.md / lib/tool-trace.mjs）。
-// 单一 chokepoint：包住 server.tool 的 handler，记录 {tool, runId, 起止时间, ms, ok, errorCode}
-// 到 tool-trace.jsonl（**不记参数/输出**，隐私安全，对齐 Codex call_trace）。
-// 默认关（env DSH_TOOL_TRACE 未开 → wrap 是恒等，注册的仍是原 handler，零开销/零回归）。
+const _callCtx = new AsyncLocalStorage()
+const _stuckDetector = makeStuckDetector({
+  enabled: !/^(0|false|no|off)$/i.test(String(envOr('DSH_STUCK_DETECTION') ?? '1').trim()),
+})
+const _workflowGuard = createWorkflowToolGuard(envOr('DSH_WORKFLOW_SKILL'))
+
+// W2 —— 工具调用追踪 + P1 轮询免疫两阶段死循环熔断（见 lib/tool-trace.mjs 与 lib/stuck-detector.mjs）。
+// 单一 chokepoint：包住 server.tool 的 handler，记录 {v, seq, eventId, agentTurn, tool, argsHash, resultDigest, runId, 起止时间, ms, ok, errorCode}
+// 到 tool-trace.jsonl（**不记参数/输出原文**，隐私安全，对齐 Codex call_trace）。
+// 轨迹落盘默认关（DSH_TOOL_TRACE 未开不写盘）；内存态 StuckDetector 默认开（DSH_STUCK_DETECTION=0 可关）。
 const _toolTrace = makeToolTrace({
   enabled: /^(1|true|yes|on)$/i.test(process.env.DSH_TOOL_TRACE || ''),
   dir: process.env.DSH_TOOL_TRACE_DIR || join(homedir(), '.dsh-agent-toolchain', 'tool-trace'),
+  stuckDetector: _stuckDetector,
+  getContext: (extra) => _callCtx.getStore() || { agentTurn: agentTurnFromMeta(extra?._meta) },
 })
 // W2（第二块）—— 统一输出预算信封（token-budget，见 lib/output-budget.mjs）：同一 chokepoint 上把 handler
 // 的返回结果过一遍 token 预算，超了就截并追加 originalTokenCount 说明块。默认关（DSH_OUTPUT_MAX_TOKENS 未设/<=0
@@ -120,12 +130,13 @@ function injectAnnotations(args) {
   }
   return args
 }
-// 调用上下文（最外层）：把本次调用来自哪个宿主回合（目前只有 Codex 在 `_meta` 里给）存进 AsyncLocalStorage，
-// 让 autoRecord / verify_report 不必改 55 个 handler 的签名就能给记录标上来源。只取 id，不取内容。
-const _callCtx = new AsyncLocalStorage()
 const withCallContext = (name, handler) => (args, extra) =>
   _callCtx.run({ tool: name, agentTurn: agentTurnFromMeta(extra?._meta) }, async () => {
     try {
+      if (_workflowGuard.active) {
+        const denied = _workflowGuard.check(name)
+        if (denied) return jtext(denied)
+      }
       const result = await (process.env.DSH_RUNTIME_BRIDGE === '1'
         ? withTaskContext({ signal: extra?.signal }, () => runTaskTool(name, args, handler, extra))
         : runTaskTool(name, args, handler, extra))
@@ -154,7 +165,7 @@ server.tool = (...args) => {
   // F04：输出预算放在**最外层**（任务层之外）。任务作业的执行闭包只包 progress/trace（不含预算），
   //   于是落盘与完整性裁决用的是**未截断**的原始结果；预算只裁剪**展示层**——同步调用裁剪最终结果，
   //   异步作业裁剪的是受理回执（jtext(taskJob) 很小）。这样"原始结果先判定并落盘，再只裁展示"。
-  return _origTool(...wrapToolArgs(injectAnnotations(injectTaskParameters(args)), (name, handler) => _outputBudget.wrap(name, withCallContext(name, _toolProgress.wrap(name, _toolTrace.wrap(name, handler))))))
+  return _origTool(...wrapToolArgs(injectAnnotations(injectTaskParameters(args)), (name, handler) => _outputBudget.wrap(name, _toolTrace.wrap(name, withCallContext(name, _toolProgress.wrap(name, handler))))))
 }
 
 server.tool(

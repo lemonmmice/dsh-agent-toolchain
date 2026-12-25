@@ -18,7 +18,13 @@ import { splitIntoChunks, CHUNKER_VERSION, detectLanguage } from "./chunker.mjs"
 import { MemoryStorageV2 } from "./storage-v2.mjs";
 import { EmbedProvider } from "./embed-provider.mjs";
 import { findSensitive, redactSensitive } from "./sensitive.mjs";
-import { stripLoneSurrogates, truncateSafe } from "./prompt-safety.mjs";
+import {
+  stripLoneSurrogates,
+  truncateSafe,
+  sanitizeInvisibleUnicode,
+  stripInvisibleUnicode,
+  assertCleanIdentifier,
+} from "./prompt-safety.mjs";
 import { anchorRelativeDates } from "./reldate.mjs";
 import { sliceTextWithCursor } from "./section-slice.mjs";
 import {
@@ -1511,15 +1517,19 @@ export class DshMemory {
     if (normalizedClass !== "fact" && normalizedClass !== "semantic") {
       throw new Error("memoryClass must be fact or semantic");
     }
-    const reasonText = String(reason ?? "");
+    const reasonSan = sanitizeInvisibleUnicode(String(reason ?? ""));
+    const reasonText = reasonSan.text;
     if ([...reasonText].length > 200) {
       throw new Error("reason must be a string of at most 200 characters");
     }
-    const evidenceText = typeof evidence === "string" ? evidence : memoryValueText(evidence ?? "");
+    const rawEvidenceText = typeof evidence === "string" ? evidence : memoryValueText(evidence ?? "");
+    const evidenceSan = sanitizeInvisibleUnicode(rawEvidenceText);
+    const evidenceText = evidenceSan.text;
     if ([...evidenceText].length > 1000) {
       throw new Error("evidence must be a string of at most 1000 characters");
     }
-    const notApplicableText = notApplicableWhen == null ? "" : String(notApplicableWhen).trim();
+    const notApplicableSan = sanitizeInvisibleUnicode(notApplicableWhen == null ? "" : String(notApplicableWhen).trim());
+    const notApplicableText = notApplicableSan.text;
     if ([...notApplicableText].length > 300) {
       throw new Error("notApplicableWhen must be a string of at most 300 characters");
     }
@@ -1534,12 +1544,24 @@ export class DshMemory {
       throw new Error("validTo must be greater than validFrom");
     }
 
-    let scannedValue;
+    let rawScannedValue;
     try {
-      scannedValue = memoryValueText(value);
+      rawScannedValue = memoryValueText(value);
     } catch {
-      scannedValue = String(value ?? "");
+      rawScannedValue = String(value ?? "");
     }
+    // P0（Operation Pale Fire 防护）：先剥离隐藏 Unicode 标签/零宽/双向控制符再做敏感凭据扫描，
+    // 既清除走私指令，又彻底封死用零宽字符拆分 token（如 sk-\u200b...）绕过敏感串过滤的手法。
+    const valueSan = sanitizeInvisibleUnicode(rawScannedValue);
+    const scannedValue = valueSan.text;
+    const totalUnicodeStripped =
+      valueSan.strippedCount + reasonSan.strippedCount + evidenceSan.strippedCount + notApplicableSan.strippedCount;
+    const unicodeCategories = [...new Set([
+      ...valueSan.categories,
+      ...reasonSan.categories,
+      ...evidenceSan.categories,
+      ...notApplicableSan.categories,
+    ])];
     const hits = [
       ...findSensitive(scannedValue),
       ...findSensitive(reasonText),
@@ -1603,6 +1625,9 @@ export class DshMemory {
       validTo: isoOrNull(validToMs),
       validToMs,
       temporalGuardNote: deadlineGuard.note,
+      unicodeSanitized: totalUnicodeStripped > 0
+        ? { strippedCount: totalUnicodeStripped, categories: unicodeCategories }
+        : null,
       ttlDays: days,
       dedupe: dedupeEnabled,
       dedupeThreshold: resolvedDedupeThreshold,
@@ -1613,12 +1638,12 @@ export class DshMemory {
 
   _prepareValueText(value, metadata) {
     if (typeof value === "string") {
-      const clean = stripLoneSurrogates(value);
+      const clean = stripInvisibleUnicode(value);
       return metadata?.anchorDates === false
         ? clean
         : anchorRelativeDates(clean, { now: metadata?.nowMs ?? Date.now(), enabled: true });
     }
-    return stripLoneSurrogates(memoryValueText(value));
+    return stripInvisibleUnicode(memoryValueText(value));
   }
 
   /** 同步保存：没有远端向量，冲突检测只靠 BM25 + 词法（仍然可用）。 */
@@ -1690,20 +1715,31 @@ export class DshMemory {
       ...decorateMemory(saved, metadata.nowMs),
       deduped: false,
       ...(metadata.temporalGuardNote ? { temporalGuardNote: metadata.temporalGuardNote } : {}),
+      ...(metadata.unicodeSanitized ? { unicodeSanitized: metadata.unicodeSanitized } : {}),
       potentialConflicts: conflicts,
       supersededIds: Array.isArray(saved.supersededIds) ? saved.supersededIds : [],
     };
   }
 
+  _validateContractMetadata(key, scope, rawTags) {
+    assertCleanIdentifier(key, "memory key");
+    assertCleanIdentifier(scope, "memory scope");
+    const parsedTags = normalizeTags(rawTags);
+    for (const tag of parsedTags) assertCleanIdentifier(tag, "memory tag");
+    if ([key, scope, ...parsedTags].some((text) => findSensitive(text).length)) {
+      throw new Error("Sensitive memory metadata");
+    }
+  }
+
   remember(key, value, scope = "global", options = {}) {
-    if ([key, scope, ...normalizeTags(options.tags)].some(text => findSensitive(text).length)) throw new Error("Sensitive memory metadata");
+    this._validateContractMetadata(key, scope, options.tags);
     const metadata = this.rememberMetadata(value, options);
     return this._saveNow(key, value, scope, metadata, null);
   }
 
   /** 事实和语义文本都先写入 SQLite；语义向量由会话结束后的队列处理。 */
   async rememberAsync(key, value, scope = "global", options = {}) {
-    if ([key, scope, ...normalizeTags(options.tags)].some(text => findSensitive(text).length)) throw new Error("Sensitive memory metadata");
+    this._validateContractMetadata(key, scope, options.tags);
     const metadata = this.rememberMetadata(value, options);
     const preparedValue = this._prepareValueText(value, metadata);
     return (await this.writeService().call({

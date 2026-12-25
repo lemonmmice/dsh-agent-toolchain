@@ -18,6 +18,7 @@
     "test:dsh-memory-package": "node scripts/test-dsh-memory-package.mjs",
     "bench:memory-store": "node scripts/bench-memory-store.mjs",
     "test:memory": "node scripts/test-memory-v2.mjs",
+    "test:harness-guards": "node scripts/test-harness-guards.mjs",
     "eval:memory": "node scripts/eval-memory.mjs",
     "build:capture-store": "node scripts/build-capture-store.mjs",
     "bench:capture-store": "node scripts/bench-capture-store.mjs",

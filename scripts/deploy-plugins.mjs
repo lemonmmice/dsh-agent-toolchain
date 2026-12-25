@@ -132,17 +132,18 @@ console.log(check ? `\nDRY RUN: ${drift} plugin(s) drifted` : `\nDEPLOYED: ${cop
 //
 // 现在：`lib/` 进同步集，且**独立报告**，让"共享模块漂移"这件事不可能再被 `0 drifted` 掩盖。
 // ---------------------------------------------------------------------------
-const sharedLib = join(root, 'lib')
-if (existsSync(sharedLib)) {
-  const dst = join(profileDir, 'lib')
+for (const [relDir, label] of [['lib', 'lib (shared)'], ['skills', 'skills (bundled)']]) {
+  const sharedDir = join(root, relDir)
+  if (!existsSync(sharedDir)) continue
+  const dst = join(profileDir, relDir)
   // 同样走共享实现（口径与 plugins/ 那段一致）
-  const unit = compareSyncUnit({ root, profileDir, rel: 'lib' })
+  const unit = compareSyncUnit({ root, profileDir, rel: relDir })
   const missing = unit.missingFiles
   const changed = unit.changedFiles
-  const files = listFiles(sharedLib)
+  const files = listFiles(sharedDir)
   const status = missing.length === 0 && changed.length === 0 ? 'in sync' : 'drift'
   if (status === 'drift') drift++
-  console.log(`${'lib (shared)'.padEnd(28)} ${status}` + (missing.length ? ` missing=${missing.length}` : '') + (changed.length ? ` changed=${changed.length}` : ''))
+  console.log(`${label.padEnd(28)} ${status}` + (missing.length ? ` missing=${missing.length}` : '') + (changed.length ? ` changed=${changed.length}` : ''))
   for (const m of missing.slice(0, 8)) console.log('    + ' + m)
   for (const c of changed.slice(0, 8)) console.log('    ~ ' + c)
   if (!check) {
@@ -150,15 +151,13 @@ if (existsSync(sharedLib)) {
     for (const f of files) {
       // ⚠ 共享实现回报的是**正斜杠**相对路径（平台无关），而 Windows 的 relative() 给反斜杠 ——
       // 这里必须转成同一口径，否则 includes() 永远为 false，文件一个都复制不过去（实测踩过）。
-      const rel = relative(sharedLib, f).split('\\').join('/')
+      const rel = relative(sharedDir, f).split('\\').join('/')
       const df = join(dst, rel)
       if (changed.includes(rel) || missing.includes(rel)) {
         mkdirSync(dirname(df), { recursive: true })
         copyFileSync(f, df)
       }
     }
-    // 这里曾按 `stale` 清理 profile 里残留的测试副本；d8c3111 删掉测试文件时只删了 `stale` 的定义、
-    // 留下了循环，真部署会在复制完之后、写部署戳之前抛 ReferenceError。仓库已无测试文件，循环一并删除。
     if (status === 'drift') copied++
   }
 }

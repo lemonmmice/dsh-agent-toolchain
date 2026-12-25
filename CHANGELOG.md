@@ -8,6 +8,13 @@ Compatibility: see [docs/compatibility.md](./docs/compatibility.md).
 
 ## [Unreleased]
 
+### Added
+
+- **Harness Security & Loop Governance (`P0` Unicode Sanitization, `P1` Polling-Immune `StuckDetector` & Typed Event Stream, `P2` Pinned-Tool Workflow Skills)** — distills battle-tested mechanisms from `aaif-goose/goose` (`v1.64`, Operation Pale Fire + Recipes) and `OpenHands/software-agent-sdk` (`v1.73`, Event Stream + `StuckDetector`) while closing upstream blind spots:
+  - **P0 Invisible Unicode Smuggling & Trojan-Source Sanitizer (`lib/unicode-safety.mjs`)**: strips Unicode Tags (`U+E0000..U+E007F`), non-IVS/chained Variation Selectors Supplement (`U+E0100..U+E01EF`), Bidi overrides/isolates (`U+202A..U+202E`, `U+2066..U+2069`, `U+061C`), non-Emoji zero-width characters (preserving legitimate `👩‍💻` ZWJ sequences and single CJK IVS ideographs), and invisible operators across `dev_skills`, `dev_read` (preserving raw disk SHA-256 for `dev_edit`), `dev_logs`, `dev_docs_read`, and `dsh-memory` (hard-rejecting hidden chars in contract identifiers `UNICODE_TAGGED_CONTRACT` and sanitizing before secret scanning so zero-width-split tokens cannot bypass credential gates).
+  - **P1 Polling-Immune Two-Stage `StuckDetector` & Privacy-Safe Event Stream (`lib/stuck-detector.mjs`, `lib/tool-trace.mjs`, `lib/harness/executor.mjs`)**: upgrades `tool-trace.jsonl` with monotonic `seq`, `eventId`, `agentTurn`, key-sorted SHA-256 `argsHash`, and timestamp-scrubbed `resultDigest` (zero plaintext arg/output leakage); enforces two-stage Nudge (`loopWarning` at 3 errors / 4 identical observations / 6 alternating oscillations) followed by preflight `STUCK_LOOP_DETECTED` circuit-breaking with 60s cooldown auto-recovery and `progressToken`/`inProgress` polling immunity (preventing OpenHands `#7082` false aborts on running builds/jobs); auto-ingests tool-call event summaries into `harness_trial` trajectories.
+  - **P2 Pinned-Tool Workflow Manifests & Pre-Run Visualization (`lib/workflow-skills.mjs`, `skills/*/SKILL.md`, `scripts/check.mjs`)**: adds strict `recommended_profile`, `allowed_tools`, and `side_effect_tools` frontmatter across all 5 bundled workflow skills (`dsh-hang-triage`, `dsh-perf-triage`, `dsh-ui-self-check`, `dsh-build-check`, `dsh-api-capture`), rejects unknown frontmatter keys (`UNKNOWN_SKILL_FRONTMATTER_KEY`, preventing Goose `#14471` silent drops) in `scripts/check.mjs`, renders pre-run side-effect banners in `dev_skills`, and enforces optional `DSH_WORKFLOW_SKILL` runtime tool pinning at the MCP call chokepoint without mutating `tools/list`.
+
 ## [dsh-memory-v1.4.0] — 2026-12-24
 
 ### Added

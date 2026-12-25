@@ -1,6 +1,9 @@
 ---
 name: dsh-api-capture
 description: 用 dsh 抓包核对桌面客户端实际发出的接口：capture_status / capture_start 开实时捕获 → 复现 → capture_query 窄条件查询（慢请求、错误、某个 host、某个 ViewModel 发起的）→ 需要时 http_request 主动重放。Use to see which APIs the client called, debug slow or failing requests, or prove an API was exercised. Triggers：抓包、调了什么接口、接口慢、请求报错、看看接口返回。
+recommended_profile: capture
+allowed_tools: [toolchain_status, capture_status, capture_start, capture_query, capture_append, capture_stop, http_request]
+side_effect_tools: [capture_start, capture_append, capture_stop, http_request]
 ---
 
 # 抓包核对接口

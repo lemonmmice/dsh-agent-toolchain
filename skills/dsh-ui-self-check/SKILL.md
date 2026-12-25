@@ -1,6 +1,9 @@
 ---
 name: dsh-ui-self-check
 description: 驱动正在运行的 Windows 桌面客户端做自验：ui_observe 观察 → ui_act 操作 → 读回 → 截图留证，包括 allowSideEffects 授权与 snapshotId 新鲜度门的正确用法、固定流程 ui_flow 与回放。Use when you need to click or type in the real desktop app, read what is on screen, or verify a UI change end to end. Triggers：点一下、看看界面、UI 自测、操作客户端、截图看看、界面有没有变。
+recommended_profile: ui
+allowed_tools: [toolchain_status, ui_status, ui_state, ui_windows, ui_tree, ui_observe, ui_launch, ui_act, ui_drive, ui_flow, ui_replay, ui_live]
+side_effect_tools: [ui_launch, ui_act, ui_drive, ui_flow, ui_replay, ui_live]
 ---
 
 # 桌面 UI 自验

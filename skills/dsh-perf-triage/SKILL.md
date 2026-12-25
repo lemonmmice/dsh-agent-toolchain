@@ -1,6 +1,9 @@
 ---
 name: dsh-perf-triage
 description: 桌面客户端卡顿 / CPU 高 / 内存上涨的取证流程：perf_probe 量 UI 线程延迟 → perf_trace 采样 → perf_hotstacks / perf_flame 拿调用链 → perf_uifreeze 看冻结；内存用 perf_dump + perf_heap + perf_gcroot。Use when the UI stutters, CPU is high, memory grows, or a call chain is needed instead of a guess. Triggers：卡顿、掉帧、CPU 高、内存泄漏、性能分析、火焰图、为什么慢。
+recommended_profile: perf
+allowed_tools: [toolchain_status, perf_probe, perf_trace, perf_hotstacks, perf_flame, perf_allocflame, perf_clrevents, perf_uifreeze, perf_dump, perf_heap, perf_gcroot, perf_report, perf_analyze, perf_clean]
+side_effect_tools: [perf_probe, perf_trace, perf_hotstacks, perf_flame, perf_allocflame, perf_clrevents, perf_uifreeze, perf_dump, perf_clean]
 ---
 
 # 性能取证

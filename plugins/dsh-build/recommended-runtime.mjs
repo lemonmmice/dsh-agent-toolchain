@@ -3,6 +3,7 @@ import { readFile, stat, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve, isAbsolute } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { randomUUID } from 'node:crypto'
+import { sanitizeInvisibleUnicode } from '../../lib/unicode-safety.mjs'
 
 const fail = (message, code = 'DEV_ADDON_INVALID') => Object.assign(new Error(message), { code })
 function required(value, name) {
@@ -46,9 +47,24 @@ export function createRecommendedRuntime(options) {
     const context = await context7()
     const deadline = AbortSignal.timeout(60000)
     const result = await context.tools.execute({ name: 'mcp__toolchain_context7__' + tool, callId: randomUUID(), arguments: parameters, signal: signal ? AbortSignal.any([signal, deadline]) : deadline })
-    const text = (result.content || []).filter(block => block.type === 'text').map(block => block.text).join('\n')
-    if (result.isError) throw fail(text || JSON.stringify(result.error), 'DEV_CONTEXT7_FAILED')
-    return { source: 'https://mcp.context7.com/mcp', text: text.slice(0, 60000), truncated: text.length > 60000, note: 'Library/version coverage is determined by the returned source. Do not infer old-framework support from newer examples.' }
+    const rawText = (result.content || []).filter(block => block.type === 'text').map(block => block.text).join('\n')
+    if (result.isError) throw fail(rawText || JSON.stringify(result.error), 'DEV_CONTEXT7_FAILED')
+    const san = sanitizeInvisibleUnicode(rawText)
+    return {
+      source: 'https://mcp.context7.com/mcp',
+      text: san.text.slice(0, 60000),
+      truncated: san.text.length > 60000,
+      note: 'Library/version coverage is determined by the returned source. Do not infer old-framework support from newer examples.',
+      ...(!san.clean
+        ? {
+            unicodeWarning: {
+              strippedCount: san.strippedCount,
+              categories: san.categories,
+              message: san.warning,
+            },
+          }
+        : {}),
+    }
   }
   async function vision(args, signal) {
     const beforePath = required(args.before, 'before')

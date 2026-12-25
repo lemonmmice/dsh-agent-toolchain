@@ -8,6 +8,7 @@ import { validateSchemas } from './lib/schema-dsl.mjs'
 import { createPrivateReferenceScanner } from './lib/private-references.mjs'
 import { findPromptRegistrations } from './lib/prompt-sections.mjs'
 import { REGISTRY, registryToolNames, mcpAnnotations, renderToolSynopsis, renderToolManual } from '../lib/tool-registry.mjs'
+import { loadBundledWorkflowSkills, validateWorkflowSkillSpec } from '../lib/workflow-skills.mjs'
 
 const root = join(fileURLToPath(import.meta.url), '..', '..')
 
@@ -250,6 +251,29 @@ for (const f of walk(root)) {
         console.error(`TOOL SYNOPSIS/MANUAL DRIFT for ${name} param ${p.name}`)
       }
     }
+  }
+}
+
+// 9. Bundled workflow SKILL.md pinned-tool manifest & invisible-Unicode guard (P0 + P2).
+//    Prevents unknown frontmatter keys from being silently ignored (Goose #14471), rejects any
+//    hidden smuggling/bidi Unicode inside bundled SKILL.md files, and verifies allowed_tools /
+//    side_effect_tools stay 100% aligned with lib/tool-registry.mjs.
+{
+  try {
+    const skills = loadBundledWorkflowSkills(root)
+    if (skills.size < 5) {
+      failures++
+      console.error(`WORKFLOW SKILLS INCOMPLETE: expected >= 5 bundled skills, found ${skills.size}`)
+    }
+    for (const [skillName, spec] of skills) {
+      for (const issue of validateWorkflowSkillSpec(spec, `skills/${skillName}/SKILL.md`)) {
+        failures++
+        console.error('WORKFLOW SKILL VIOLATION:', issue)
+      }
+    }
+  } catch (err) {
+    failures++
+    console.error('WORKFLOW SKILL PARSE FAIL:', err.message)
   }
 }
 
